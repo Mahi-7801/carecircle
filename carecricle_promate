@@ -1,0 +1,1688 @@
+# CARECIRCLE – COMPLETE ANDROID APP + BACKEND + RAILWAY HOSTING MASTER PROMPT
+
+## 1. YOUR ROLE
+
+Act as a senior software architect, Android developer, backend developer, database engineer, UI/UX designer, DevOps engineer, QA engineer and application security engineer.
+
+Your task is to inspect, design, develop, test and prepare a complete production-ready Android application called **CareCircle**.
+
+Do not create only a UI demonstration or a basic prototype. Build a properly connected application with a working Android frontend, backend APIs, MySQL database, notification system, background workers and deployment configuration.
+
+Work carefully in phases. Keep the code maintainable, secure, scalable and easy to update.
+
+### Main project details
+
+- Application name: CareCircle
+- Tagline: Care Today. Together Always.
+- Platform: Android only
+- Primary language: Kotlin
+- UI: Jetpack Compose + Material 3
+- Backend: Node.js + Express + TypeScript
+- Database: MySQL
+- Hosting: Railway
+- Push notifications: Firebase Cloud Messaging (FCM)
+- Authentication: Backend-managed authentication with JWT
+- Architecture: MVVM + Clean Architecture principles
+- Main UI theme: Purple and white
+- Initial target users: Families and elderly people
+- Long-term scalability objective: Support growth towards 100,000 registered users through measured infrastructure scaling.
+
+Do not introduce AI features or AI-dependent functionality. Core app features must work using normal application logic, backend services and Android capabilities.
+
+---
+
+# 2. FIRST: INSPECT THE EXISTING PROJECT
+
+Before writing code:
+
+1. Inspect the entire existing workspace.
+2. Identify existing Android projects, backend folders, packages and dependencies.
+3. Check existing screens, navigation, database configuration and API integrations.
+4. Identify incomplete features and existing bugs.
+5. Inspect any supplied Google Stitch designs, screenshots, logos and UI references.
+6. Preserve existing working code.
+7. Do not delete or replace the project simply to create a new template.
+8. Identify the current build system and installed development tools.
+9. Create an implementation plan based on the actual workspace.
+
+If the project is empty, create a clean project structure.
+
+If a project already exists, extend it safely.
+
+Do not claim that a feature exists until it has actually been implemented and tested.
+
+---
+
+# 3. APPLICATION PURPOSE
+
+CareCircle is a family care coordination application.
+
+The main purpose is to help family members look after elderly parents and grandparents.
+
+Example:
+
+A grandmother lives at home. Her grandson lives somewhere else and has his own Android phone.
+
+Her medicine is scheduled for 12:00 PM.
+
+At 12:00 PM:
+
+- Grandmother receives a medicine reminder.
+- Grandson receives a family medicine alert.
+- Other approved family members can also receive an alert.
+- One family member can accept responsibility for following up.
+- The other family members see who accepted.
+- The accepting member can call the grandmother.
+- The family can record the follow-up outcome.
+- The family can see the status in its shared dashboard.
+
+The application should make family care easier, more organised and more reliable.
+
+Important: Receiving a reminder, accepting an alert, making a phone call and confirming that medicine was taken are four different events. Never automatically assume that a phone call proves medicine was taken.
+
+---
+
+# 4. TECHNOLOGY STACK
+
+Use the following technologies unless an existing project has a strong technical reason to retain a compatible alternative.
+
+## Android application
+
+- Kotlin
+- Android Studio
+- Jetpack Compose
+- Material 3
+- MVVM architecture
+- Kotlin Coroutines
+- StateFlow
+- Navigation Compose
+- Retrofit
+- OkHttp
+- Kotlin Serialization
+- Room Database
+- DataStore
+- WorkManager
+- Firebase Cloud Messaging
+- Coil for images
+- Android Text-to-Speech
+- Android notification system
+
+Use stable, mutually compatible dependency versions. Do not blindly use old or experimental dependencies.
+
+## Backend
+
+- Node.js
+- TypeScript
+- Express.js
+- REST API
+- MySQL
+- Prisma ORM or another well-maintained MySQL-compatible ORM
+- Zod validation
+- Argon2id password hashing
+- JWT access tokens
+- Refresh token rotation
+- Firebase Admin SDK
+- Structured logging
+- Centralised error handling
+
+## Infrastructure
+
+Use Railway for the initial production architecture.
+
+Create separate services for:
+
+1. Backend API
+2. Background reminder and notification worker
+3. MySQL database
+
+Use Railway private networking for internal service-to-database communication.
+
+Do not expose the database publicly unless a specific requirement makes it necessary.
+
+Use Railway environment variables for secrets and configuration.
+
+Do not put credentials in source code.
+
+---
+
+# 5. PROJECT STRUCTURE
+
+Create a clean monorepo or preserve an existing suitable structure.
+
+Suggested structure:
+
+```text
+CareCircle/
+│
+├── android/
+│   ├── app/
+│   ├── core/
+│   │   ├── common/
+│   │   ├── database/
+│   │   ├── network/
+│   │   ├── designsystem/
+│   │   └── notifications/
+│   ├── feature/
+│   │   ├── auth/
+│   │   ├── home/
+│   │   ├── family/
+│   │   ├── medicines/
+│   │   ├── alerts/
+│   │   ├── checkin/
+│   │   ├── appointments/
+│   │   ├── emergency/
+│   │   ├── tasks/
+│   │   ├── health/
+│   │   ├── expenses/
+│   │   ├── shifts/
+│   │   ├── documents/
+│   │   └── profile/
+│   └── build.gradle.kts
+│
+├── backend/
+│   ├── src/
+│   │   ├── config/
+│   │   ├── middleware/
+│   │   ├── modules/
+│   │   ├── database/
+│   │   ├── workers/
+│   │   ├── notifications/
+│   │   ├── storage/
+│   │   ├── utils/
+│   │   ├── app.ts
+│   │   └── server.ts
+│   ├── prisma/
+│   ├── tests/
+│   ├── Dockerfile
+│   └── package.json
+│
+├── docs/
+│   ├── PROJECT_PLAN.md
+│   ├── ARCHITECTURE.md
+│   ├── DATABASE_SCHEMA.md
+│   ├── API_DOCUMENTATION.md
+│   ├── SECURITY.md
+│   ├── TESTING_CHECKLIST.md
+│   ├── RAILWAY_DEPLOYMENT.md
+│   ├── SCALABILITY_PLAN.md
+│   └── DEVELOPMENT_STATUS.md
+│
+├── railway/
+│   └── deployment configuration
+│
+├── .gitignore
+└── README.md
+```
+
+Modify this structure if the existing project requires it.
+
+---
+
+# 6. UI/UX DESIGN SYSTEM
+
+Create a professional, friendly and simple interface.
+
+## Visual identity
+
+- Main colour: Purple
+- Secondary colour: White
+- Background: Light neutral background
+- Cards: White with subtle elevation
+- Text: Dark, readable text
+- Buttons: Rounded corners
+- Icons: Clear Material icons
+- Navigation: Simple bottom navigation
+- Layout: Clean spacing and readable typography
+
+Avoid excessive gradients, unnecessary animations and complicated layouts.
+
+## Accessibility
+
+Elderly people must be able to use the app comfortably.
+
+Implement:
+
+- Large readable text.
+- Large touch targets.
+- High-contrast buttons.
+- Clear icons with text labels.
+- Simple navigation.
+- Telugu and English language support.
+- Text-to-Speech for important reminders.
+- Easy Mode.
+- Clear confirmation messages.
+- Accessible error messages.
+
+## Main navigation
+
+Bottom navigation:
+
+1. Home
+2. Medicines
+3. Family
+4. Alerts
+5. Profile
+
+Other features should be accessible through clearly organised Home screen cards.
+
+## Required screen groups
+
+### Authentication
+
+- Splash screen
+- Welcome screen
+- Registration
+- Login
+- Forgot password
+- OTP or supported verification flow
+- Profile setup
+
+### Family
+
+- Create family
+- Join family
+- Invite members
+- Pending invitations
+- Family member list
+- Member profile
+- Member permissions
+- Family settings
+
+### Medicines
+
+- Medicine dashboard
+- Add medicine
+- Edit medicine
+- Medicine details
+- Schedule creation
+- Today's medicine schedule
+- Medicine history
+- Stock tracker
+- Refill reminders
+
+### Alerts
+
+- Active alerts
+- Alert details
+- Accept responsibility
+- Call follow-up
+- Alert history
+- Escalation status
+
+### Other modules
+
+- Daily check-in
+- Emergency SOS
+- Appointments
+- Doctor details
+- Care tasks
+- Health records
+- Expenses
+- Care duty roster
+- Medical documents
+- Easy Mode
+- Profile and settings
+
+All buttons must have working navigation or an actual implemented action. Never leave fake buttons.
+
+---
+
+# 7. USER AUTHENTICATION
+
+Implement:
+
+- Registration with name, phone/email and password.
+- Login.
+- Secure password hashing using Argon2id.
+- Access token.
+- Refresh token rotation.
+- Logout.
+- Device registration.
+- Session management.
+- Password reset through a properly configured verification process.
+
+Security requirements:
+
+- Never store plain-text passwords.
+- Never hardcode JWT secrets.
+- Store refresh tokens securely.
+- Validate all authentication requests.
+- Implement rate limits for login and registration.
+- Do not reveal whether an account exists through unnecessarily detailed error messages.
+
+Android token storage must use appropriate secure storage.
+
+---
+
+# 8. FAMILY CIRCLE
+
+A family can contain a maximum of 10 active members, including the elderly person.
+
+Features:
+
+- Create a family.
+- Add family name.
+- Invite members.
+- Join using an invitation.
+- View family members.
+- Set member roles.
+- Remove members.
+- Leave a family.
+- Manage permissions.
+
+Suggested roles:
+
+- Family Admin
+- Caregiver
+- Family Member
+- Senior Member
+
+## Invitation security
+
+Do not allow anyone who knows a family invitation link to automatically access family information.
+
+Implement:
+
+- Random, unguessable invitation tokens.
+- Expiration.
+- Single-use or limited-use invitations.
+- Server-side validation.
+- Optional administrator approval.
+- Invitation revocation.
+- Audit logs.
+
+Enforce the 10-member limit transactionally on the backend. Do not rely only on Android-side checks.
+
+A user must never be able to access another family's information by changing an ID in an API request.
+
+---
+
+# 9. MEDICINE MANAGEMENT
+
+Implement a complete medicine management system.
+
+Medicine fields:
+
+- Medicine name.
+- Dosage text.
+- Instructions.
+- Start date.
+- End date.
+- Schedule.
+- Before/after food note.
+- Prescribing doctor, if provided.
+- Additional notes.
+- Active/inactive status.
+
+Allow users to create multiple daily schedules.
+
+Examples:
+
+- 8:00 AM
+- 12:00 PM
+- 8:00 PM
+
+Support:
+
+- Daily schedules.
+- Selected weekdays.
+- Start and end dates.
+- Pause and resume.
+- Edit schedules.
+- Delete schedules.
+- Medicine history.
+- Today's schedule.
+- Upcoming schedule.
+
+Do not invent dosage instructions or recommend changing medication. The app records schedules entered by authorised users.
+
+---
+
+# 10. CRITICAL FAMILY MEDICINE ALERT SYSTEM
+
+This is one of the most important features.
+
+Build it carefully with server-side coordination.
+
+## Example
+
+Grandmother's medicine reminder is scheduled for 12:00 PM.
+
+Family members:
+
+- Grandmother
+- Grandson
+- Daughter
+- Son
+
+At 12:00 PM, the system should create one scheduled occurrence and one associated family alert.
+
+## Workflow
+
+### Step 1: Schedule creation
+
+An authorised family member creates the medicine schedule.
+
+Save it in MySQL.
+
+### Step 2: Occurrence generation
+
+A background worker checks upcoming schedules and generates the relevant medicine occurrence.
+
+Requirements:
+
+- Prevent duplicate occurrences.
+- Handle time zones.
+- Use idempotent processing.
+- Recover after worker restarts.
+- Record processing status.
+
+### Step 3: Alert creation
+
+Create one family alert for the occurrence.
+
+Send an FCM notification to registered devices of eligible family members.
+
+Notification should contain:
+
+- Medicine reminder.
+- Senior member's name.
+- Scheduled time.
+- Family name.
+- Open-alert action.
+
+### Step 4: Alert acceptance
+
+A family member presses:
+
+"I WILL HANDLE THIS"
+
+The backend must decide which member successfully accepts the alert.
+
+Use an atomic database transaction or conditional update.
+
+Only one member can successfully accept the same alert.
+
+Other members should see:
+
+"Your family member has accepted this reminder."
+
+Show the accepting member's name and acceptance time.
+
+### Step 5: Stop repeated alert sound
+
+The app should stop its local repeating alert when:
+
+- The user accepts the alert.
+- Another member successfully accepts it.
+- The alert is cancelled or resolved.
+
+Use FCM updates and refresh the backend state when necessary.
+
+Never depend on a single notification to synchronise all devices.
+
+### Step 6: Call follow-up
+
+After accepting, show:
+
+"Call Grandmother"
+
+Open the Android dialler using the saved phone number.
+
+Do not silently make a call.
+
+After returning to the app, ask the user to record the call outcome:
+
+- ANSWERED
+- NO_ANSWER
+- UNABLE_TO_CALL
+- FOLLOW_UP_REQUIRED
+
+Save:
+
+- Member ID.
+- Alert ID.
+- Call outcome.
+- Timestamp.
+- Optional notes.
+
+A call record is not proof that medicine was taken.
+
+### Step 7: Medicine confirmation
+
+Show a separate medicine status action.
+
+For example:
+
+- Confirmed taken.
+- Not confirmed.
+- Needs follow-up.
+
+Record who confirmed it and when.
+
+Do not automatically mark medicine as taken because someone accepted an alert or made a phone call.
+
+### Step 8: Escalation
+
+If nobody accepts an alert within a configured period:
+
+- Notify backup family members.
+- Update escalation status.
+- Record escalation events.
+- Avoid sending unlimited repeated notifications.
+
+Allow administrators to configure escalation intervals and eligible contacts.
+
+## Alert states
+
+Use a well-defined state machine, such as:
+
+- PENDING
+- ACCEPTED
+- CALL_PENDING
+- FOLLOW_UP_REQUIRED
+- MEDICINE_CONFIRMED
+- UNCONFIRMED
+- ESCALATED
+- CANCELLED
+
+Document valid state transitions and reject invalid transitions.
+
+## Reliability requirements
+
+- Database is the source of truth.
+- FCM is a notification delivery mechanism, not the database.
+- Use an outbox pattern for notification delivery.
+- Retry transient failures with exponential backoff and jitter.
+- Use bounded retries.
+- Avoid duplicate notifications.
+- Record FCM delivery results where available.
+- Support offline devices.
+- Synchronise state when devices reconnect.
+
+Never promise that Android or FCM will deliver every alert instantly. Respect notification permissions, battery settings, Do Not Disturb and Android background execution restrictions.
+
+---
+
+# 11. DAILY SAFETY CHECK-IN
+
+Allow the elderly person to submit a daily check-in.
+
+Check-in options:
+
+- I AM FINE
+- I NEED HELP
+
+Support configurable check-in periods:
+
+- Morning
+- Afternoon
+- Night
+
+Workflow:
+
+1. Create the expected check-in.
+2. Notify the elderly person.
+3. Allow them to submit a response.
+4. Notify family members when help is requested.
+5. If the check-in is overdue, notify configured caregivers.
+6. Save the check-in history.
+
+Do not automatically interpret a missed check-in as an emergency. Clearly distinguish overdue check-ins from confirmed SOS events.
+
+---
+
+# 12. MEDICINE STOCK TRACKER
+
+Fields:
+
+- Medicine name.
+- Current quantity.
+- Unit.
+- Refill threshold.
+- Purchase date.
+- Expiry date, if entered.
+- Notes.
+
+Features:
+
+- Low-stock warning.
+- Refill reminder.
+- Purchase history.
+- Stock adjustment history.
+
+Do not recommend medicine substitutions.
+
+---
+
+# 13. DOCTOR APPOINTMENT MANAGER
+
+Features:
+
+- Add doctor.
+- Doctor name.
+- Hospital or clinic.
+- Contact number.
+- Appointment date.
+- Appointment time.
+- Reason for visit.
+- Notes.
+- Reminder notifications.
+- Appointment history.
+
+Support editing and cancellation.
+
+---
+
+# 14. EMERGENCY SOS
+
+Create an easy-to-find SOS screen.
+
+When a user intentionally activates SOS:
+
+1. Create an emergency event.
+2. Notify authorised family members.
+3. Display the emergency status.
+4. Offer calling configured emergency contacts.
+5. Offer sharing the user's location with permission.
+6. Record the event and its resolution.
+
+Location sharing must be opt-in and visible.
+
+Do not continuously track users in the background without explicit consent.
+
+The application must clearly explain that it is not a replacement for official emergency services.
+
+---
+
+# 15. FAMILY CARE TASK ASSIGNMENT
+
+Allow family members to assign care tasks.
+
+Examples:
+
+- Buy groceries.
+- Collect medicine.
+- Arrange doctor appointment.
+- Visit grandmother.
+- Pick up a prescription.
+
+Fields:
+
+- Task title.
+- Description.
+- Assigned member.
+- Due date.
+- Priority.
+- Status.
+- Created by.
+- Completion timestamp.
+
+Statuses:
+
+- TODO
+- IN_PROGRESS
+- COMPLETED
+- CANCELLED
+
+Show pending tasks on the Home screen.
+
+---
+
+# 16. HEALTH RECORD HISTORY
+
+Allow authorised family members to record manually supplied health information.
+
+Examples:
+
+- Blood pressure.
+- Blood sugar.
+- Temperature.
+- Weight.
+- Notes.
+- Measurement date.
+
+Features:
+
+- History list.
+- Simple charts.
+- Date filters.
+- Export.
+- Record editing with audit history.
+
+Clearly mark values as user-entered records.
+
+Do not diagnose diseases or recommend treatments.
+
+Apply strict family permissions to health records.
+
+---
+
+# 17. GRANDFAMILY EASY MODE
+
+Create a simplified interface for elderly people.
+
+Features:
+
+- Large text.
+- Large buttons.
+- Telugu and English.
+- Text-to-Speech.
+- Simple Home screen.
+- Medicine reminder shortcut.
+- Call family shortcut.
+- SOS shortcut.
+- Daily check-in shortcut.
+
+Do not make important actions difficult to find.
+
+Allow users to enable or disable Easy Mode.
+
+---
+
+# 18. FAMILY MEDICAL EXPENSE TRACKER
+
+Features:
+
+- Add expense.
+- Amount.
+- Category.
+- Date.
+- Paid by.
+- Notes.
+- Monthly total.
+- Expense history.
+- Filters.
+
+Example categories:
+
+- Medicine.
+- Doctor.
+- Hospital.
+- Travel.
+- Medical tests.
+- Other.
+
+Keep expense information private to authorised family members.
+
+---
+
+# 19. FAMILY CARE DUTY ROSTER
+
+Allow family members to organise caregiving responsibilities.
+
+Features:
+
+- Add a shift.
+- Assign member.
+- Date.
+- Start time.
+- End time.
+- Notes.
+- Handover notes.
+- Reminder.
+
+Prevent conflicting assignments where appropriate.
+
+---
+
+# 20. MEDICAL DOCUMENT VAULT
+
+Allow authorised users to upload:
+
+- Prescriptions.
+- Medical reports.
+- Discharge summaries.
+- Appointment documents.
+- Other family medical documents.
+
+Requirements:
+
+- Private object storage.
+- File size limits.
+- File type validation.
+- Secure signed URLs with short expiry.
+- Access permissions.
+- Audit logs.
+- Delete and revoke access.
+- Avoid exposing permanent public document URLs.
+
+Do not store sensitive documents in a public directory.
+
+---
+
+# 21. DATABASE DESIGN
+
+Use MySQL with proper foreign keys, indexes, constraints and migrations.
+
+Create tables for the following modules:
+
+## Authentication and family
+
+- users
+- user_profiles
+- families
+- family_members
+- family_invites
+- devices
+- refresh_tokens
+
+## Medicine
+
+- medicines
+- medicine_schedules
+- schedule_occurrences
+- medicine_logs
+- medicine_inventory
+- medicine_purchases
+
+## Alerts
+
+- family_alerts
+- alert_events
+- alert_acceptances
+- call_updates
+- evidence_files
+- notification_outbox
+- notification_deliveries
+
+## Other modules
+
+- check_ins
+- emergency_contacts
+- emergency_events
+- doctors
+- appointments
+- care_tasks
+- task_assignments
+- health_records
+- care_expenses
+- care_shifts
+- shift_handover
+- medical_documents
+- document_permissions
+- audit_logs
+
+You may adjust table names and normalisation based on the final architecture.
+
+## Database rules
+
+1. Use UTC timestamps.
+2. Store each family's or user's IANA timezone.
+3. Default initial Indian timezone to Asia/Kolkata, but allow configuration.
+4. Add appropriate indexes.
+5. Use foreign keys.
+6. Use unique constraints.
+7. Use transactions for important state changes.
+8. Use migrations.
+9. Avoid unnecessary duplicate data.
+10. Never trust user-supplied family IDs without checking membership and permission.
+
+Important constraints:
+
+- Maximum 10 active family members.
+- Unique occurrence per schedule and scheduled time.
+- One alert per occurrence.
+- One successful acceptance per alert.
+- Unique device registration where appropriate.
+- Prevent duplicate notification processing.
+- Maintain audit history for important changes.
+
+---
+
+# 22. REST API DEVELOPMENT
+
+Use the prefix:
+
+`/api/v1`
+
+Implement consistent request and response formats.
+
+## Authentication
+
+- POST /auth/register
+- POST /auth/login
+- POST /auth/refresh
+- POST /auth/logout
+- POST /auth/forgot-password
+- POST /auth/reset-password
+
+## Family
+
+- POST /families
+- GET /families
+- GET /families/:familyId
+- GET /families/:familyId/members
+- POST /families/:familyId/invites
+- POST /invites/join
+- POST /families/:familyId/members/:memberId/approve
+- DELETE /families/:familyId/members/:memberId
+
+## Medicines
+
+- POST /families/:familyId/medicines
+- GET /families/:familyId/medicines
+- GET /medicines/:medicineId
+- PATCH /medicines/:medicineId
+- DELETE /medicines/:medicineId
+- POST /medicines/:medicineId/schedules
+- PATCH /schedules/:scheduleId
+- GET /families/:familyId/medicines/today
+- POST /occurrences/:occurrenceId/confirm
+
+## Alerts
+
+- GET /alerts/active
+- GET /alerts/:alertId
+- POST /alerts/:alertId/accept
+- POST /alerts/:alertId/call-updates
+- POST /alerts/:alertId/resolve
+- POST /alerts/:alertId/escalate
+
+## Devices
+
+- POST /devices/register
+- DELETE /devices/:deviceId
+
+## Other modules
+
+Implement complete CRUD and permission-checked endpoints for:
+
+- Check-ins.
+- Emergency events.
+- Appointments.
+- Care tasks.
+- Health records.
+- Expenses.
+- Care shifts.
+- Medical documents.
+
+For each endpoint:
+
+- Validate input.
+- Authenticate the user.
+- Authorise family access.
+- Return consistent errors.
+- Use pagination for lists.
+- Prevent IDOR vulnerabilities.
+- Add tests.
+
+Do not implement only the endpoint names. Implement actual business logic.
+
+---
+
+# 23. RAILWAY HOSTING AND AUTOMATED SERVER MANAGEMENT
+
+Use Railway as the initial hosting platform.
+
+The goal is to reduce manual server administration while keeping the system reliable.
+
+## Required Railway services
+
+### Service 1: API
+
+Runs the Express backend.
+
+Requirements:
+
+- Long-running service.
+- Health endpoint.
+- Structured logs.
+- Graceful shutdown.
+- Environment-based configuration.
+- Database connection pooling.
+- Rate limiting.
+- Request timeouts.
+- Deployment health checks.
+
+### Service 2: Background worker
+
+Runs reminder generation and notification delivery.
+
+Requirements:
+
+- Long-running worker.
+- Separate from API request handling.
+- Processes database-backed jobs.
+- Supports graceful shutdown.
+- Handles duplicate jobs safely.
+- Retries temporary errors.
+- Uses bounded concurrency.
+- Does not lose pending jobs when restarting.
+
+### Service 3: MySQL
+
+Use Railway MySQL.
+
+Requirements:
+
+- Private networking.
+- Persistent database storage.
+- Automated backups where configured.
+- Restore procedure.
+- Connection limits.
+- Proper indexes.
+- Migration process.
+
+Do not assume the default MySQL service is automatically highly available. Document the available database backup and high-availability options and their additional costs before enabling them.
+
+## Deployment automation
+
+Configure:
+
+- GitHub-based deployments.
+- Separate development and production environments.
+- Environment variables.
+- Dockerfiles where appropriate.
+- Health checks.
+- Database migrations.
+- Deployment logs.
+- Rollback instructions.
+- Graceful service restarts.
+
+Never run destructive database migrations automatically without a safe migration plan and backup considerations.
+
+## Server management
+
+Automate where supported:
+
+- Application restarts after failures.
+- Health reporting.
+- Deployment checks.
+- Worker recovery.
+- Log collection.
+- Error reporting.
+- Resource monitoring.
+
+Do not claim that Railway automatically performs every operation.
+
+Railway supports vertical resource scaling within plan limits and configurable replicas. Horizontal replica counts must be configured. If automatic horizontal scaling is needed, implement it only after checking supported Railway APIs and billing implications.
+
+Do not build a fragile autoscaler that repeatedly creates and removes replicas.
+
+---
+
+# 24. SCALABILITY: 1,000 TO 100,000 REGISTERED USERS
+
+Design the application so it can grow.
+
+Important: 100,000 registered users does not mean 100,000 users are online simultaneously.
+
+Measure and design for both registered users and concurrent users.
+
+## Backend scaling
+
+- Keep API services stateless.
+- Support multiple API replicas.
+- Do not store shared application state only in local memory.
+- Use shared storage for distributed rate limits if required.
+- Reuse database connections.
+- Configure pool sizes carefully.
+- Calculate total possible database connections across all replicas.
+- Use graceful shutdown.
+- Apply backpressure.
+- Avoid unbounded background jobs.
+
+## Database performance
+
+- Add indexes based on actual query patterns.
+- Inspect slow queries.
+- Use EXPLAIN for important queries.
+- Avoid SELECT *.
+- Avoid N+1 queries.
+- Use cursor pagination for large activity lists.
+- Use transactions for critical updates.
+- Avoid unnecessary joins and repeated requests.
+- Keep database and API in the same region where practical.
+
+Never increase API replicas without considering the total MySQL connection budget.
+
+## Dashboard performance
+
+Create efficient endpoints such as:
+
+- GET /dashboard/summary
+- GET /families/:familyId/overview
+- GET /families/:familyId/medicines/today
+- GET /alerts/active
+- GET /families/:familyId/activity
+
+Do not make the Android application call 15 separate APIs just to load the Home screen.
+
+## Caching
+
+Use caching only where appropriate.
+
+Possible cached data:
+
+- Public configuration.
+- Non-sensitive static data.
+- Frequently accessed read-only metadata.
+
+Redis may be added later if actual traffic justifies it.
+
+Do not add Redis automatically if it is not needed.
+
+Never allow stale cached data to control:
+
+- Medicine alert acceptance.
+- Permissions.
+- Family membership.
+- Emergency state.
+- Medicine confirmation.
+
+Use explicit cache invalidation.
+
+## Android performance
+
+- Use Room for local caching.
+- Display cached content immediately where possible.
+- Refresh from the backend.
+- Use pagination.
+- Reuse Retrofit and OkHttp clients.
+- Avoid duplicate requests.
+- Debounce search.
+- Cancel obsolete requests.
+- Use Compose LazyColumn for large lists.
+- Avoid unnecessary recompositions.
+- Keep heavy processing off the main thread.
+- Handle network failures cleanly.
+
+---
+
+# 25. NOTIFICATION AND WORKER RELIABILITY
+
+Implement a database-backed notification outbox.
+
+Workflow:
+
+1. Business event occurs.
+2. Save event and notification job in a database transaction.
+3. Worker retrieves pending jobs.
+4. Worker sends FCM notification.
+5. Worker records the outcome.
+6. Temporary errors are retried.
+7. Permanent errors are recorded.
+8. Duplicate processing is prevented using idempotency.
+
+Use exponential backoff with jitter and maximum retry counts.
+
+Do not retry invalid device tokens indefinitely.
+
+Handle:
+
+- Offline devices.
+- Expired FCM tokens.
+- Duplicate notifications.
+- Worker restarts.
+- Database outages.
+- Temporary FCM failures.
+- Delayed notifications.
+- Device reconnects.
+
+Do not depend on WebSockets as the only alert delivery mechanism.
+
+Use FCM for push notifications and backend synchronisation for the authoritative alert state.
+
+Android requirements:
+
+- Request notification permission on Android 13+.
+- Create notification channels.
+- Respect Android background restrictions.
+- Respect Do Not Disturb.
+- Explain battery optimisation limitations.
+- Use exact alarms only when permitted and justified.
+- Do not promise unrestricted full-screen notifications.
+- Provide local reminders as a supplementary mechanism where appropriate.
+
+---
+
+# 26. SECURITY AND PRIVACY
+
+Treat family health information as sensitive data.
+
+Implement:
+
+- HTTPS.
+- Password hashing.
+- JWT verification.
+- Refresh token rotation.
+- Role-based access control.
+- Family-level permission checks.
+- Request validation.
+- SQL injection protection.
+- Rate limiting.
+- File upload validation.
+- Secure document access.
+- Audit logs.
+- Secret management.
+- Secure error handling.
+
+Never:
+
+- Hardcode credentials.
+- Commit .env files.
+- Log passwords or access tokens.
+- Expose private documents publicly.
+- Allow access to another family's data.
+- Trust Android-side permission checks alone.
+- Store unnecessary personal information.
+
+Create a data retention and account deletion policy.
+
+Document how backups and deleted user data are handled.
+
+---
+
+# 27. API SECURITY AND RELIABILITY
+
+Implement:
+
+- Helmet or equivalent secure HTTP headers.
+- CORS restricted to required origins.
+- Request size limits.
+- Validation using Zod.
+- Centralised error handling.
+- Request IDs.
+- Rate limits.
+- Timeouts.
+- Database error handling.
+- Graceful shutdown.
+- Structured logs.
+
+Return meaningful HTTP status codes.
+
+Use:
+
+- 400 for invalid input.
+- 401 for unauthenticated requests.
+- 403 for unauthorised access.
+- 404 for missing resources.
+- 409 for conflicts.
+- 429 for rate limits.
+- 500 for unexpected server errors.
+- 503 for temporary service unavailability.
+
+Never return raw stack traces to Android clients.
+
+---
+
+# 28. TESTING
+
+Do not skip testing.
+
+## Android tests
+
+- Login and registration.
+- Navigation.
+- Family creation.
+- Invitation flow.
+- Medicine CRUD.
+- Schedule creation.
+- Notification permission.
+- Alert acceptance.
+- Offline mode.
+- Error states.
+- Easy Mode.
+- Language support.
+
+## Backend tests
+
+- Authentication.
+- Family permissions.
+- Family member limit.
+- Medicine CRUD.
+- Occurrence generation.
+- Duplicate prevention.
+- Alert acceptance concurrency.
+- Call updates.
+- Medicine confirmation.
+- Notification retries.
+- Document permissions.
+
+## Critical concurrency test
+
+Simulate two family members accepting the same alert at almost the same time.
+
+Expected result:
+
+- Exactly one successful acceptance.
+- Other member receives a conflict response.
+- Database remains consistent.
+- Both clients can refresh and see the correct accepting member.
+
+## Load testing
+
+Use a staging environment and synthetic notification adapter.
+
+Use a controlled load-testing tool such as k6.
+
+Test gradually with:
+
+- 100 virtual users.
+- 500 virtual users.
+- 1,000 virtual users.
+- 5,000 virtual users.
+- 10,000 virtual users.
+
+Larger concurrency tests should only be run after checking infrastructure costs and capacity.
+
+Measure:
+
+- Requests per second.
+- p50 latency.
+- p95 latency.
+- p99 latency.
+- Error rate.
+- CPU.
+- Memory.
+- Database connections.
+- Slow queries.
+- Worker queue delay.
+
+Set performance targets based on measured workload. A possible initial goal is p95 below 300 ms for ordinary read APIs under an agreed staging workload, but this is a target, not a guarantee.
+
+Never run heavy load tests against production or send real family notifications during testing.
+
+---
+
+# 29. MONITORING AND ERROR REPORTING
+
+Build operational visibility.
+
+Track:
+
+- API request count.
+- API response time.
+- API error rate.
+- CPU usage.
+- Memory usage.
+- Event-loop delay.
+- Database connection count.
+- Database query latency.
+- Worker queue length.
+- Oldest pending notification.
+- FCM errors.
+- Duplicate job prevention.
+- Deployment health.
+
+Create:
+
+- /health
+- /ready
+
+Health checks should distinguish application availability from database readiness.
+
+Do not expose sensitive internal information through public health endpoints.
+
+Remember that a deployment health check is not a replacement for continuous monitoring.
+
+Create alerts for:
+
+- API unavailable.
+- Database unavailable.
+- High error rate.
+- Worker stopped.
+- Notification queue growing.
+- Backup failure.
+- Unexpected resource usage.
+
+---
+
+# 30. BACKUP AND DISASTER RECOVERY
+
+Implement a documented backup strategy.
+
+Requirements:
+
+- Automated MySQL backups where available.
+- Retention policy.
+- Backup status monitoring.
+- Restore instructions.
+- Recovery testing.
+- Database migration backups.
+- Private document storage backups.
+- Recovery plan for accidental deletion.
+
+Do not claim a backup works until a restore test has been performed.
+
+Document expected recovery time and possible data-loss window.
+
+---
+
+# 31. DEVELOPMENT PHASES
+
+Build the application in the following order.
+
+Do not attempt to implement all modules simultaneously.
+
+## Phase 1: Project foundation
+
+- Inspect existing workspace.
+- Create architecture.
+- Create documentation.
+- Configure Android.
+- Configure backend.
+- Configure MySQL.
+- Configure environment variables.
+- Create initial navigation.
+- Build and test.
+
+## Phase 2: Authentication and family
+
+- Registration.
+- Login.
+- Refresh tokens.
+- Family creation.
+- Invitations.
+- Family member roles.
+- Member limit.
+- Permissions.
+
+## Phase 3: Medicine management
+
+- Medicine CRUD.
+- Schedule creation.
+- Today's medicines.
+- Medicine history.
+- Local reminders.
+- Time-zone support.
+
+## Phase 4: Shared family alert engine
+
+- Schedule occurrence generation.
+- Notification outbox.
+- FCM integration.
+- Atomic alert acceptance.
+- Synchronisation across devices.
+- Call follow-up.
+- Separate medicine confirmation.
+- Escalation.
+
+This phase must receive additional testing because it is a critical application feature.
+
+## Phase 5: Other family features
+
+- Daily check-in.
+- Medicine stock.
+- Doctor appointments.
+- Emergency SOS.
+- Care tasks.
+- Health records.
+- Easy Mode.
+- Expenses.
+- Duty roster.
+- Medical document vault.
+
+## Phase 6: Performance and security
+
+- Database indexing.
+- Query optimisation.
+- Pagination.
+- Room caching.
+- Rate limits.
+- Permission audits.
+- Load testing.
+- Monitoring.
+- Backup verification.
+
+## Phase 7: Railway deployment
+
+- Configure API service.
+- Configure worker service.
+- Configure MySQL.
+- Set environment variables.
+- Configure private networking.
+- Configure deployment checks.
+- Run migrations safely.
+- Deploy staging.
+- Test staging.
+- Prepare production deployment instructions.
+
+---
+
+# 32. DEVELOPMENT RULES FOR THE CODING AGENT
+
+Follow these rules throughout the project.
+
+1. Do not stop after creating a plan.
+2. Start implementation after the initial inspection and plan.
+3. Work phase by phase.
+4. Do not skip important features.
+5. Do not create fake APIs.
+6. Do not use hardcoded production data.
+7. Do not create non-functional buttons.
+8. Do not leave TODO placeholders for critical functionality.
+9. Do not silently ignore build errors.
+10. Do not change the selected stack without explaining why.
+11. Do not install unnecessary dependencies.
+12. Do not introduce AI features.
+13. Do not expose secrets.
+14. Do not overwrite existing working code unnecessarily.
+15. Do not claim tests passed without running them.
+16. Do not claim deployment succeeded unless verified.
+17. Do not claim that the app supports 100,000 concurrent users without evidence.
+18. Ask before destructive actions.
+19. Keep documentation updated.
+20. Report blockers clearly.
+
+If a feature requires a credential, account or service connection that has not been supplied, implement the integration safely and document the required configuration. Do not invent credentials.
+
+If a task is blocked, continue with independent tasks that can safely proceed.
+
+---
+
+# 33. REQUIRED DOCUMENTATION
+
+Maintain these files:
+
+### PROJECT_PLAN.md
+Project goals, feature list, milestones and progress.
+
+### ARCHITECTURE.md
+Android architecture, backend architecture and infrastructure diagram.
+
+### DATABASE_SCHEMA.md
+Tables, relationships, indexes and constraints.
+
+### API_DOCUMENTATION.md
+All API routes, request examples, responses and errors.
+
+### SECURITY.md
+Authentication, permissions, privacy and security controls.
+
+### TESTING_CHECKLIST.md
+Unit tests, integration tests, Android tests and load tests.
+
+### RAILWAY_DEPLOYMENT.md
+Services, variables, deployment instructions, backups and rollback.
+
+### SCALABILITY_PLAN.md
+Performance targets, capacity measurements and scaling strategy.
+
+### DEVELOPMENT_STATUS.md
+Completed features, incomplete features, known bugs and next steps.
+
+Update these documents as the project changes.
+
+---
+
+# 34. FINAL ACCEPTANCE CRITERIA
+
+The project is not complete merely because the Android app opens.
+
+The following must work:
+
+- User registration and login.
+- Family creation.
+- Family invitations.
+- Maximum 10 active family members.
+- Family-level permissions.
+- Medicine creation.
+- Medicine scheduling.
+- Scheduled occurrence generation.
+- FCM notifications.
+- Shared alert acceptance.
+- Exactly one successful alert acceptance.
+- Other family phones update after acceptance.
+- Phone dialler follow-up.
+- Call outcome recording.
+- Separate medicine confirmation.
+- Escalation.
+- Daily check-in.
+- SOS.
+- Appointments.
+- Care tasks.
+- Health record history.
+- Medicine stock.
+- Expenses.
+- Duty roster.
+- Medical documents.
+- Easy Mode.
+- Offline caching.
+- Backend security.
+- Railway deployment configuration.
+- Automated worker recovery.
+- Backup and restore documentation.
+- Tests for critical business logic.
+
+Every completed feature must be tested and documented.
+
+---
+
+# 35. FINAL INSTRUCTIONS
+
+Start by inspecting the current project.
+
+Then provide:
+
+1. Current project status.
+2. Existing code and architecture assessment.
+3. Missing features.
+4. Technical risks.
+5. Proposed implementation plan.
+6. Files that need to be created or modified.
+
+After the initial assessment, begin Phase 1 implementation.
+
+Continue through the phases without repeatedly asking for permission for ordinary, reversible coding tasks.
+
+Ask for confirmation before:
+- Deleting existing data.
+- Overwriting important project files.
+- Performing destructive database operations.
+- Deploying a production database migration.
+- Spending money on a new paid service.
+- Sending real notifications to users.
+
+Prioritise a working, tested application over a large amount of incomplete code.
+
+**FINAL GOAL:**
+
+Build CareCircle as a complete, secure and reliable Android family-care application using Kotlin, Jetpack Compose, Node.js, TypeScript, MySQL, Firebase Cloud Messaging and Railway.
+
+Start with a cost-conscious deployment that is easy to manage. Build the architecture so it can expand from early users towards 10,000 and eventually 100,000 registered users through measured performance testing and appropriate infrastructure scaling.
+
+Do not promise zero downtime, instant notification delivery or unlimited capacity. Prove reliability through tests, monitoring and documented recovery procedures.
+
+**Now inspect the existing workspace and begin implementation.**

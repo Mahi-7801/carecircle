@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+storage/evidence/*
+!storage/evidence/README.md
+storage/avatars/*
+storage/chat/*
+storage/chat_doc/*
+storage/chat_videos_audio/*
+storage/medicines/*

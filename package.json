@@ -1,0 +1,13 @@
+{
+  "name": "carecircle",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "npm --prefix backend install",
+    "start": "npm --prefix backend run start",
+    "typecheck": "npm --prefix backend run typecheck"
+  }
+}
