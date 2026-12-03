@@ -39,7 +39,9 @@
         "MODIFY_AUDIO_SETTINGS",
         "VIBRATE",
         "ACCESS_FINE_LOCATION",
-        "ACCESS_COARSE_LOCATION"
+        "ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#6D28D9",
@@ -79,6 +81,17 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
-    }
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "ea9029ce-b306-4fe5-9b46-cc11f355dad0"
+      }
+    },
+    "owner": "mahibujjipapa"
   }
 }
