@@ -1,15 +1,32 @@
+import path from 'node:path';
 import express, { Router } from 'express';
 import { z } from 'zod';
 import { pool } from '../config/db.js';
 import { requireAuth, type AuthedRequest } from '../middleware/auth.js';
 import { requireFamily, assertMemberOfFamily, type FamilyAccess } from '../middleware/family.js';
+import { publishReminderEvent } from '../realtime/hub.js';
+import { ensureCareModuleSchema } from '../utils/careModuleSchema.js';
 import { badRequest, notFound, unauthorized } from '../utils/errors.js';
-import { MAX_MEDIA_BYTES, resolveStoredFilePath, saveMediaAsset } from '../utils/mediaStorage.js';
-import { toUtcIso } from '../utils/time.js';
+import { inferMediaKind, MAX_MEDIA_BYTES, resolveStoredFilePath, saveMediaAsset } from '../utils/mediaStorage.js';
+import { formatTimeLabel, toUtcIso } from '../utils/time.js';
 import { verifyAccessToken } from '../utils/tokens.js';
+import { emitFamilyGroupChatMessage } from './chat.js';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?$/);
 const norm = (v: string) => v.replace('T', ' ').replace(/(\d{2}:\d{2})(?::\d{2})?$/, '$1:00');
+
+function humanizeLabel(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return 'Other';
+  if (/^[A-Z0-9_]+$/.test(clean)) {
+    return clean
+      .toLowerCase()
+      .split('_')
+      .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+      .join(' ');
+  }
+  return clean;
+}
 
 // ==================== CARE TASKS ====================
 
@@ -42,13 +59,15 @@ function mapTask(r: Record<string, any>) {
 
 tasksRouter.post('/families/:familyId/tasks', requireFamily, async (req, res, next) => {
   try {
+    await ensureCareModuleSchema();
     const fa = req as unknown as FamilyAccess;
     const body = taskSchema.parse(req.body);
     if (body.assignedTo) await assertMemberOfFamily(body.assignedTo, fa.familyId);
+    const dueNorm = body.dueAt ? norm(body.dueAt) : null;
     const [result] = await pool.execute(
       `INSERT INTO care_tasks (family_id, title, description, assigned_to, due_at, priority, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [fa.familyId, body.title, body.description ?? null, body.assignedTo ?? null, body.dueAt ? norm(body.dueAt) : null, body.priority, fa.userId]
+      [fa.familyId, body.title, body.description ?? null, body.assignedTo ?? null, dueNorm, body.priority, fa.userId]
     );
     const id = Number((result as { insertId: number }).insertId);
     const [rows] = await pool.execute(
@@ -56,7 +75,61 @@ tasksRouter.post('/families/:familyId/tasks', requireFamily, async (req, res, ne
        LEFT JOIN user_profiles p ON p.user_id = t.assigned_to WHERE t.id = ?`,
       [id]
     );
-    res.status(201).json(mapTask((rows as Record<string, any>[])[0]));
+    const mapped = mapTask((rows as Record<string, any>[])[0]);
+
+    if (body.assignedTo) {
+      try {
+        const [metaRows] = await pool.execute(
+          `SELECT up.full_name AS creator_name, f.name AS family_name
+           FROM families f
+           LEFT JOIN user_profiles up ON up.user_id = ?
+           WHERE f.id = ?`,
+          [fa.userId, fa.familyId]
+        );
+        const meta = (metaRows as Record<string, any>[])[0] ?? {};
+        const actorName = String(meta.creator_name ?? 'Family member');
+        const duePart = dueNorm
+          ? ` on ${dueNorm.slice(0, 10)} at ${formatTimeLabel(dueNorm.slice(11, 19))}`
+          : '';
+        const spokenText = `Care task reminder from ${actorName}. Assigned to you: ${body.title}${duePart}. Priority: ${body.priority.toLowerCase()}.`;
+
+        await pool.execute(
+          `INSERT IGNORE INTO notification_outbox (family_id, user_id, kind, title, body, payload_json, idempotency_key)
+           VALUES (?, ?, 'TASK_ASSIGNED', ?, ?, ?, ?)`,
+          [
+            fa.familyId,
+            body.assignedTo,
+            `Care task assigned — ${body.title}`,
+            `${actorName} assigned you: ${body.title}${duePart}`,
+            JSON.stringify({ taskId: id, assignedTo: body.assignedTo, priority: body.priority }),
+            `task:${id}:assigned:${body.assignedTo}`,
+          ]
+        ).catch(() => {});
+
+        await publishReminderEvent({
+          familyId: fa.familyId,
+          targetUserIds: [body.assignedTo],
+          eventType: 'alert:voice_notice',
+          payload: {
+            type: 'alert:voice_notice',
+            familyId: fa.familyId,
+            noticeKind: 'TASK_ASSIGNED',
+            title: `Care Task · ${body.title}`,
+            body: `${actorName} assigned to you${duePart}`,
+            spokenText,
+            actorName,
+            taskTitle: body.title,
+            priority: body.priority,
+            dueAt: dueNorm,
+            route: '/tasks',
+          },
+        }).catch(() => {});
+      } catch {
+        /* non-blocking notification */
+      }
+    }
+
+    res.status(201).json(mapped);
   } catch (err) {
     next(err);
   }
@@ -139,7 +212,7 @@ healthRouter.use(requireAuth);
 
 const healthSchema = z.object({
   userId: z.number().int(),
-  kind: z.enum(['BLOOD_PRESSURE', 'BLOOD_SUGAR', 'TEMPERATURE', 'WEIGHT', 'HEART_RATE', 'OTHER']),
+  kind: z.string().trim().min(1).max(80),
   valueNum1: z.number().optional().nullable(),
   valueNum2: z.number().optional().nullable(),
   unit: z.string().max(30).optional(),
@@ -165,6 +238,7 @@ function mapHealth(r: Record<string, any>) {
 
 healthRouter.post('/families/:familyId/health-records', requireFamily, async (req, res, next) => {
   try {
+    await ensureCareModuleSchema();
     const fa = req as unknown as FamilyAccess;
     const body = healthSchema.parse(req.body);
     await assertMemberOfFamily(body.userId, fa.familyId);
@@ -228,7 +302,7 @@ export const expensesRouter = Router();
 expensesRouter.use(requireAuth);
 
 const expenseSchema = z.object({
-  category: z.enum(['MEDICINE', 'DOCTOR', 'HOSPITAL', 'TRAVEL', 'MEDICAL_TESTS', 'OTHER']),
+  category: z.string().trim().min(1).max(80),
   amount: z.number().positive().max(10_000_000),
   spentOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   paidBy: z.number().int(),
@@ -254,6 +328,7 @@ function mapExpense(r: Record<string, any>) {
 
 expensesRouter.post('/families/:familyId/expenses', requireFamily, async (req, res, next) => {
   try {
+    await ensureCareModuleSchema();
     const fa = req as unknown as FamilyAccess;
     const body = expenseSchema.parse(req.body);
     await assertMemberOfFamily(body.paidBy, fa.familyId);
@@ -262,12 +337,69 @@ expensesRouter.post('/families/:familyId/expenses', requireFamily, async (req, r
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [fa.familyId, body.category, body.amount, body.spentOn, body.paidBy, body.description ?? null, body.notes ?? null]
     );
+    const expenseId = Number((result as { insertId: number }).insertId);
     const [rows] = await pool.execute(
       `SELECT e.*, p.full_name AS paid_by_name FROM care_expenses e
        LEFT JOIN user_profiles p ON p.user_id = e.paid_by WHERE e.id = ?`,
-      [Number((result as { insertId: number }).insertId)]
+      [expenseId]
     );
-    res.status(201).json(mapExpense((rows as Record<string, any>[])[0]));
+    const mapped = mapExpense((rows as Record<string, any>[])[0]);
+
+    try {
+      const [actorRows] = await pool.execute(`SELECT full_name FROM user_profiles WHERE user_id = ?`, [fa.userId]);
+      const actorName = String((actorRows as Array<{ full_name?: string }>)[0]?.full_name ?? mapped.paidByName ?? 'Family member');
+      const paidByName = String(mapped.paidByName ?? actorName);
+      const catLabel = humanizeLabel(body.category);
+      const amountNum = Number(body.amount);
+      const amountLabel = Number.isInteger(amountNum) ? String(amountNum) : amountNum.toFixed(2);
+      const descPart = body.description?.trim() ? `\nNote: ${body.description.trim()}` : '';
+      const chatBody =
+        `💸 Care Expense Added by ${actorName}\n` +
+        `Category: ${catLabel}\n` +
+        `Amount: ₹${amountLabel}\n` +
+        `Paid by: ${paidByName} · Date: ${body.spentOn}${descPart}`;
+
+      await emitFamilyGroupChatMessage({
+        familyId: fa.familyId,
+        senderId: fa.userId,
+        bodyText: chatBody,
+        kind: 'TEXT',
+      }).catch(() => {});
+
+      await pool.execute(
+        `INSERT IGNORE INTO notification_outbox (family_id, kind, title, body, payload_json, idempotency_key)
+         VALUES (?, 'EXPENSE_ADDED', ?, ?, ?, ?)`,
+        [
+          fa.familyId,
+          `Expense Added — ₹${amountLabel} (${catLabel})`,
+          `${paidByName} spent ₹${amountLabel} on ${catLabel} (${body.spentOn})`,
+          JSON.stringify({ expenseId, category: body.category, amount: amountNum }),
+          `expense:${expenseId}:added`,
+        ]
+      ).catch(() => {});
+
+      const spokenText = `Expense update from ${actorName}. ₹${amountLabel} spent on ${catLabel} on ${body.spentOn}${body.description?.trim() ? `. ${body.description.trim()}` : ''}.`;
+      await publishReminderEvent({
+        familyId: fa.familyId,
+        eventType: 'alert:voice_notice',
+        payload: {
+          type: 'alert:voice_notice',
+          familyId: fa.familyId,
+          noticeKind: 'EXPENSE_ADDED',
+          title: `Expense · ₹${amountLabel} (${catLabel})`,
+          body: `${paidByName} · ${body.spentOn}${body.description?.trim() ? ` · ${body.description.trim()}` : ''}`,
+          spokenText,
+          actorName,
+          category: catLabel,
+          amount: amountNum,
+          route: '/expenses',
+        },
+      }).catch(() => {});
+    } catch {
+      /* non-blocking notification */
+    }
+
+    res.status(201).json(mapped);
   } catch (err) {
     next(err);
   }
@@ -524,7 +656,7 @@ function mapDocument(r: Record<string, any>) {
 
 const docSchema = z.object({
   title: z.string().min(1).max(200),
-  category: z.enum(['PRESCRIPTION', 'REPORT', 'DISCHARGE', 'APPOINTMENT', 'OTHER']).default('OTHER'),
+  category: z.string().trim().min(1).max(80).default('OTHER'),
   fileName: z.string().min(1).max(255),
   storageKey: z.string().max(500).optional(),
   contentType: z.string().max(120).optional(),
@@ -566,6 +698,7 @@ documentsRouter.post(
 
 documentsRouter.post('/families/:familyId/documents', requireFamily, async (req, res, next) => {
   try {
+    await ensureCareModuleSchema();
     const fa = req as unknown as FamilyAccess;
     const body = docSchema.parse(req.body);
     const safePrefix = `${fa.familyId}-`;
@@ -591,7 +724,65 @@ documentsRouter.post('/families/:familyId/documents', requireFamily, async (req,
        LEFT JOIN user_profiles p ON p.user_id = d.uploaded_by WHERE d.id = ?`,
       [id]
     );
-    res.status(201).json(mapDocument((rows as Record<string, any>[])[0]));
+    const mapped = mapDocument((rows as Record<string, any>[])[0]);
+
+    try {
+      const uploaderName = String(mapped.uploadedByName ?? 'Family member');
+      const catLabel = humanizeLabel(body.category);
+      const chatMediaKey = providedValid ? path.posix.basename(storageKey.replace(/\\/g, '/')) : null;
+      const ext = path.extname(body.fileName).replace('.', '').toLowerCase();
+      const chatKind = chatMediaKey ? inferMediaKind(ext, body.contentType ?? '') : 'TEXT';
+      const chatBody =
+        `📎 Medical Document Shared by ${uploaderName}\n` +
+        `Title: ${body.title}\n` +
+        `Category: ${catLabel}` +
+        `${!chatMediaKey ? `\nFile: ${body.fileName}` : ''}`;
+
+      await emitFamilyGroupChatMessage({
+        familyId: fa.familyId,
+        senderId: fa.userId,
+        bodyText: chatBody,
+        kind: chatKind,
+        mediaKey: chatMediaKey,
+        mediaName: chatMediaKey ? body.fileName : null,
+        mediaMime: chatMediaKey ? (body.contentType ?? 'application/octet-stream') : null,
+        mediaSize: chatMediaKey ? (body.sizeBytes ?? null) : null,
+      }).catch(() => {});
+
+      await pool.execute(
+        `INSERT IGNORE INTO notification_outbox (family_id, kind, title, body, payload_json, idempotency_key)
+         VALUES (?, 'DOCUMENT_ADDED', ?, ?, ?, ?)`,
+        [
+          fa.familyId,
+          `Medical Document — ${body.title}`,
+          `${uploaderName} shared ${body.title} (${catLabel})`,
+          JSON.stringify({ documentId: id, category: body.category, fileName: body.fileName }),
+          `doc:${id}:added`,
+        ]
+      ).catch(() => {});
+
+      const spokenText = `Medical document shared by ${uploaderName}. Added ${body.title} under ${catLabel}.`;
+      await publishReminderEvent({
+        familyId: fa.familyId,
+        eventType: 'alert:voice_notice',
+        payload: {
+          type: 'alert:voice_notice',
+          familyId: fa.familyId,
+          noticeKind: 'DOCUMENT_ADDED',
+          title: `Document Shared · ${body.title}`,
+          body: `${uploaderName} · ${catLabel} · ${body.fileName}`,
+          spokenText,
+          actorName: uploaderName,
+          category: catLabel,
+          docTitle: body.title,
+          route: '/chat/group',
+        },
+      }).catch(() => {});
+    } catch {
+      /* non-blocking notification */
+    }
+
+    res.status(201).json(mapped);
   } catch (err) {
     next(err);
   }

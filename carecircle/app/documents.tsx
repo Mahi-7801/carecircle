@@ -3,12 +3,12 @@ import * as DocumentPicker from 'expo-document-picker';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useFocusEffect } from 'expo-router';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Modal, Pressable, RefreshControl, ScrollView, View } from 'react-native';
 
 import { ChatAudioBubble, ChatVideoBubble, fmtBytes } from '../components/ChatMediaBubbles';
 import { EmptyCard, FeatureHeader, SectionCard } from '../components/FeatureShell';
-import { Badge, Button, Card, ConfirmDialog, ErrorView, Input, Loading, Screen, Select, T } from '../components/ui';
+import { Badge, Button, Card, ComboSelect, ConfirmDialog, ErrorView, Input, Loading, ModalSheet, Screen, T } from '../components/ui';
 import { api, errorMessage, getAccessToken } from '../lib/api';
 import { getCached, readCache, setCache } from '../lib/cache';
 import { uploadMedicalDocumentFile } from '../lib/chatMedia';
@@ -17,11 +17,12 @@ import { useFamily } from '../lib/family';
 import { formatDate } from '../lib/format';
 import { useLang } from '../lib/lang';
 import { openDocumentInDevice } from '../lib/openDocument';
+import { useRealtime } from '../lib/realtime';
 import { playSound } from '../lib/sounds';
 import { colors, spacing } from '../lib/theme';
 import type { DocumentCategory, ListResponse, MedicalDocument } from '../lib/types';
 
-const CATEGORIES: DocumentCategory[] = ['PRESCRIPTION', 'REPORT', 'DISCHARGE', 'APPOINTMENT', 'OTHER'];
+const PRESET_CATEGORIES: DocumentCategory[] = ['PRESCRIPTION', 'REPORT', 'DISCHARGE', 'APPOINTMENT', 'OTHER'];
 const EMOJI: Record<string, string> = { PRESCRIPTION: '📝', REPORT: '📄', DISCHARGE: '📋', APPOINTMENT: '🗓️', OTHER: '📁' };
 
 type PickedLocalFile = {
@@ -30,6 +31,11 @@ type PickedLocalFile = {
   mimeType: string;
   sizeBytes?: number;
 };
+
+function resolveDocCategoryLabel(cat: string, t: (key: string) => string): string {
+  if (PRESET_CATEGORIES.includes(cat)) return t(`documents.category.${cat}` as never);
+  return cat;
+}
 
 function iconForDoc(doc: MedicalDocument): { name: React.ComponentProps<typeof Ionicons>['name']; color: string; bg: string } {
   const ct = (doc.contentType ?? '').toLowerCase();
@@ -46,11 +52,18 @@ function iconForDoc(doc: MedicalDocument): { name: React.ComponentProps<typeof I
   if (ct === 'application/pdf' || fn.endsWith('.pdf')) {
     return { name: 'document-text', color: colors.danger, bg: colors.dangerLight };
   }
+  if (ct.includes('spreadsheet') || ct.includes('excel') || /\.(xls|xlsx|csv)$/.test(fn)) {
+    return { name: 'grid', color: '#047857', bg: colors.successLight };
+  }
+  if (ct.includes('word') || /\.(doc|docx|rtf|txt)$/.test(fn)) {
+    return { name: 'document', color: '#1D4ED8', bg: colors.infoLight };
+  }
   return { name: 'document-attach', color: colors.warning, bg: colors.warningLight };
 }
 
 export default function DocumentsScreen() {
   const { familyId, loading: familyLoading } = useFamily();
+  const { subscribe } = useRealtime();
   const { t } = useLang();
   const cacheKey = familyId ? `documents:${familyId}` : '';
   const initial = cacheKey ? getCached<MedicalDocument[]>(cacheKey) : undefined;
@@ -94,6 +107,14 @@ export default function DocumentsScreen() {
   }, [familyId, familyLoading]);
 
   useFocusEffect(useCallback(() => { void load(true); }, [load]));
+
+  useEffect(() => {
+    return subscribe((evt) => {
+      if (evt.type === 'alert:voice_notice' && evt.familyId === familyId && evt.noticeKind === 'DOCUMENT_ADDED') {
+        void load(true);
+      }
+    });
+  }, [subscribe, familyId, load]);
 
   const pickAnyFile = async () => {
     const res = await DocumentPicker.getDocumentAsync({
@@ -164,7 +185,7 @@ export default function DocumentsScreen() {
 
       await api.post(`/families/${familyId}/documents`, {
         title: title.trim(),
-        category,
+        category: category.trim() || 'OTHER',
         fileName: finalName,
         storageKey,
         contentType,
@@ -175,6 +196,7 @@ export default function DocumentsScreen() {
       setTitle('');
       setFileName('');
       setPickedFile(null);
+      setToast(t('documents.sharedFamilyNotice'));
       await load();
     } catch (e) {
       setToast(errorMessage(e));
@@ -228,7 +250,7 @@ export default function DocumentsScreen() {
     <Screen scroll={false} padded={false}>
       <FeatureHeader
         title={t('documents.title')}
-        subtitle="Private medical records for your family"
+        subtitle="PDF, Word, Excel, images & family sharing"
         icon="folder"
         tone="purple"
         refreshing={refreshing}
@@ -248,7 +270,7 @@ export default function DocumentsScreen() {
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} tintColor="#6D28D9" />}>
         {toast && <Card style={{ backgroundColor: colors.successLight, marginBottom: spacing.md }}><T color="#047857" bold>{toast}</T></Card>}
         <Card style={{ backgroundColor: colors.primaryLight, marginBottom: spacing.md }}>
-          <T size="sm" color={colors.primaryDark}>📎 {t('documents.hint')}</T>
+          <T size="sm" color={colors.primaryDark}>📎 {t('documents.hintAll')}</T>
         </Card>
         <SectionCard title={t('documents.title')}>
           {items.length === 0 ? (
@@ -257,6 +279,7 @@ export default function DocumentsScreen() {
             items.map((d) => {
               const iconMeta = iconForDoc(d);
               const sizeStr = fmtBytes(d.sizeBytes);
+              const catLabel = resolveDocCategoryLabel(d.category, t);
               return (
                 <Card key={d.id} onPress={d.fileUrl ? () => openDocument(d) : undefined}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
@@ -273,7 +296,7 @@ export default function DocumentsScreen() {
                         {d.uploadedByName ? ` · ${d.uploadedByName}` : ''}
                       </T>
                     </View>
-                    <Badge label={t(`documents.category.${d.category}` as never)} tone="primary" />
+                    <Badge label={catLabel} tone="primary" />
                   </View>
                   <View style={{ flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm }}>
                     {d.fileUrl && (
@@ -303,44 +326,45 @@ export default function DocumentsScreen() {
       </ScrollView>
 
       {/* Upload / Add Document Modal */}
-      <Modal visible={formOpen} transparent animationType="fade" onRequestClose={() => setFormOpen(false)}>
-        <View style={{ flex: 1, backgroundColor: colors.overlay, justifyContent: 'center', padding: spacing.xl }}>
-          <Card style={{ marginBottom: 0 }}>
-            <T size="lg" bold style={{ marginBottom: spacing.md }}>{t('documents.add')}</T>
-            <View style={{ flexDirection: 'row', gap: spacing.sm, marginBottom: spacing.md }}>
-              <Button
-                title={t('documents.pickFile')}
-                variant="secondary"
-                size="sm"
-                icon="document-attach-outline"
-                onPress={() => void pickAnyFile()}
-                style={{ flex: 1 }}
-              />
-              <Button
-                title={t('documents.pickPhoto')}
-                variant="secondary"
-                size="sm"
-                icon="image-outline"
-                onPress={() => void pickPhotoFile()}
-                style={{ flex: 1 }}
-              />
-            </View>
-            {pickedFile && (
-              <View style={{ backgroundColor: colors.primarySoft, borderRadius: 12, padding: spacing.sm, marginBottom: spacing.sm, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Ionicons name="checkmark-circle" size={18} color={colors.success} />
-                <T size="xs" bold color={colors.primaryDark} numberOfLines={1} style={{ flex: 1 }}>
-                  {pickedFile.fileName} {pickedFile.sizeBytes ? `(${fmtBytes(pickedFile.sizeBytes)})` : ''}
-                </T>
-              </View>
-            )}
-            <Input label={t('documents.titleField')} value={title} onChangeText={setTitle} icon="create-outline" />
-            <Select label={t('documents.category')} value={category} onChange={setCategory} options={CATEGORIES.map((c) => ({ value: c, label: `${EMOJI[c]} ${t(`documents.category.${c}` as never)}` }))} />
-            <Input label={t('documents.fileName')} value={fileName} onChangeText={setFileName} icon="document-outline" />
-            <Button title={busy ? t('documents.uploading') : t('common.save')} onPress={() => void save()} loading={busy} full />
-            <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
-          </Card>
+      <ModalSheet visible={formOpen} onClose={() => setFormOpen(false)} title={t('documents.add')}>
+        <View style={{ flexDirection: 'row', gap: spacing.sm, marginBottom: spacing.md }}>
+          <Button
+            title={t('documents.pickFileAll')}
+            variant="secondary"
+            size="sm"
+            icon="document-attach-outline"
+            onPress={() => void pickAnyFile()}
+            style={{ flex: 1 }}
+          />
+          <Button
+            title={t('documents.pickPhoto')}
+            variant="secondary"
+            size="sm"
+            icon="image-outline"
+            onPress={() => void pickPhotoFile()}
+            style={{ flex: 1 }}
+          />
         </View>
-      </Modal>
+        {pickedFile && (
+          <View style={{ backgroundColor: colors.primarySoft, borderRadius: 12, padding: spacing.sm, marginBottom: spacing.sm, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Ionicons name="checkmark-circle" size={18} color={colors.success} />
+            <T size="xs" bold color={colors.primaryDark} numberOfLines={1} style={{ flex: 1 }}>
+              {pickedFile.fileName} {pickedFile.sizeBytes ? `(${fmtBytes(pickedFile.sizeBytes)})` : ''}
+            </T>
+          </View>
+        )}
+        <Input label={t('documents.titleField')} value={title} onChangeText={setTitle} icon="create-outline" />
+        <ComboSelect
+          label={t('documents.category')}
+          value={category}
+          onChange={setCategory}
+          options={PRESET_CATEGORIES.map((c) => ({ value: c, label: `${EMOJI[c]} ${t(`documents.category.${c}` as never)}` }))}
+          icon="folder-outline"
+        />
+        <Input label={t('documents.fileName')} value={fileName} onChangeText={setFileName} icon="document-outline" />
+        <Button title={busy ? t('documents.uploading') : t('common.save')} onPress={() => void save()} loading={busy} full />
+        <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
+      </ModalSheet>
 
       {/* Media Document Preview Modal (Images, Audio, Video) */}
       <Modal visible={Boolean(previewDoc)} transparent animationType="fade" onRequestClose={() => setPreviewDoc(null)}>

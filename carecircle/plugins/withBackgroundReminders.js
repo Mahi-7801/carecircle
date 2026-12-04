@@ -21,6 +21,8 @@ object ReminderStorage {
   private const val KEY_TTS_ENABLED = "ttsEnabled"
   private const val KEY_LANG = "lang"
   private const val KEY_FAMILY_NAME = "familyName"
+  private const val KEY_HEART_SAFE = "heartSafeMode"
+  private const val KEY_SOUND_VOLUME = "soundVolume"
   private const val KEY_LAST_EVENT_ID = "lastEventId"
   private const val KEY_UPCOMING_JSON = "upcomingJson"
   private const val KEY_DELIVERED = "deliveredKeys"
@@ -37,8 +39,11 @@ object ReminderStorage {
     enabled: Boolean,
     ttsEnabled: Boolean,
     lang: String,
-    familyName: String?
+    familyName: String?,
+    heartSafeMode: Boolean,
+    soundVolume: Int
   ) {
+    val safeVol = soundVolume.coerceIn(0, 100)
     prefs(context).edit()
       .putString(KEY_API_BASE, apiBase.trim().trimEnd('/'))
       .putString(KEY_DEVICE_TOKEN, deviceToken ?: "")
@@ -46,6 +51,15 @@ object ReminderStorage {
       .putBoolean(KEY_TTS_ENABLED, ttsEnabled)
       .putString(KEY_LANG, if (lang == "te") "te" else "en")
       .putString(KEY_FAMILY_NAME, familyName ?: "")
+      .putBoolean(KEY_HEART_SAFE, heartSafeMode)
+      .putInt(KEY_SOUND_VOLUME, safeVol)
+      .apply()
+  }
+
+  fun saveSoundSettings(context: Context, heartSafeMode: Boolean, soundVolume: Int) {
+    prefs(context).edit()
+      .putBoolean(KEY_HEART_SAFE, heartSafeMode)
+      .putInt(KEY_SOUND_VOLUME, soundVolume.coerceIn(0, 100))
       .apply()
   }
 
@@ -66,6 +80,9 @@ object ReminderStorage {
   fun isTtsEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_TTS_ENABLED, true)
   fun getLang(context: Context): String = prefs(context).getString(KEY_LANG, "en") ?: "en"
   fun getFamilyName(context: Context): String = prefs(context).getString(KEY_FAMILY_NAME, "") ?: ""
+  fun isHeartSafeMode(context: Context): Boolean = prefs(context).getBoolean(KEY_HEART_SAFE, false)
+  fun getSoundVolume(context: Context): Int = prefs(context).getInt(KEY_SOUND_VOLUME, 100).coerceIn(0, 100)
+  fun isVibrateOnly(context: Context): Boolean = getSoundVolume(context) <= 0
 
   fun getLastEventId(context: Context): Long = prefs(context).getLong(KEY_LAST_EVENT_ID, 0L)
   fun setLastEventId(context: Context, eventId: Long) {
@@ -140,6 +157,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -151,12 +169,15 @@ import java.util.Locale
 
 object ReminderNotifier {
   const val URGENT_CHANNEL_ID = "cc_reminders_urgent"
+  const val VIBRATE_CHANNEL_ID = "cc_reminders_vibrate"
+  const val CALL_CHANNEL_ID = "cc_reminders_calls"
   const val SERVICE_CHANNEL_ID = "cc_reminders_service"
   private val mainHandler = Handler(Looper.getMainLooper())
   private var ttsEngine: TextToSpeech? = null
   private var ttsReady = false
   private var pendingSpeechText: String? = null
   private var pendingSpeechLang: String = "en"
+  private var pendingSpeechVol: Float = 1.0f
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -168,7 +189,7 @@ object ReminderNotifier {
         "CareCircle Background Reminders",
         NotificationManager.IMPORTANCE_LOW
       ).apply {
-        description = "Keeps medicine & appointment reminders active even when logged out"
+        description = "Keeps medicine, call & message alerts active even when closed or logged out"
         setShowBadge(false)
       }
       nm.createNotificationChannel(svcChannel)
@@ -194,6 +215,42 @@ object ReminderNotifier {
       }
       nm.createNotificationChannel(urgent)
     }
+
+    if (nm.getNotificationChannel(CALL_CHANNEL_ID) == null) {
+      val ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val ringAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+      val callChannel = NotificationChannel(
+        CALL_CHANNEL_ID,
+        "CareCircle Incoming Calls",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Incoming audio & video call ring alerts when app is closed or logged out"
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0L, 500L, 250L, 500L)
+        setSound(ringUri, ringAttrs)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      }
+      nm.createNotificationChannel(callChannel)
+    }
+
+    if (nm.getNotificationChannel(VIBRATE_CHANNEL_ID) == null) {
+      val vibChannel = NotificationChannel(
+        VIBRATE_CHANNEL_ID,
+        "CareCircle Heart-Safe Vibrate Alerts",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Silent gentle vibration-only alerts for heart-safe mode"
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0L, 240L, 180L, 240L)
+        setSound(null, null)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      }
+      nm.createNotificationChannel(vibChannel)
+    }
   }
 
   fun notificationIdFor(dedupeKey: String): Int {
@@ -207,22 +264,27 @@ object ReminderNotifier {
     body: String,
     spokenText: String,
     payloadJson: String?,
-    forceSpeak: Boolean = false
+    forceSpeak: Boolean = false,
+    channelKind: String = "urgent"
   ) {
     val appCtx = context.applicationContext
     if (!ReminderStorage.markDeliveredIfNew(appCtx, dedupeKey)) return
 
     ensureChannels(appCtx)
-    postNotification(appCtx, dedupeKey, title, body)
-    pulseVibrate(appCtx)
+    val vibrateOnly = ReminderStorage.isVibrateOnly(appCtx)
+    postNotification(appCtx, dedupeKey, title, body, vibrateOnly, channelKind)
+    pulseVibrate(appCtx, gentle = vibrateOnly)
 
     if (!payloadJson.isNullOrBlank()) {
       BackgroundReminderModule.emitReminderEvent(payloadJson)
     }
 
-    if ((forceSpeak || ReminderStorage.isTtsEnabled(appCtx)) && spokenText.isNotBlank()) {
+    if (!vibrateOnly && (forceSpeak || ReminderStorage.isTtsEnabled(appCtx)) && spokenText.isNotBlank()) {
+      val volPct = ReminderStorage.getSoundVolume(appCtx)
+      val heartSafe = ReminderStorage.isHeartSafeMode(appCtx)
+      val scale = ((volPct / 100.0f) * if (heartSafe) 0.72f else 1.0f).coerceIn(0.05f, 1.0f)
       acquireBriefWakeLock(appCtx)
-      speakAloud(appCtx, spokenText, ReminderStorage.getLang(appCtx))
+      speakAloud(appCtx, spokenText, ReminderStorage.getLang(appCtx), scale)
     }
   }
 
@@ -233,7 +295,14 @@ object ReminderNotifier {
     } catch (_: Throwable) {}
   }
 
-  private fun postNotification(context: Context, dedupeKey: String, title: String, body: String) {
+  private fun postNotification(
+    context: Context,
+    dedupeKey: String,
+    title: String,
+    body: String,
+    vibrateOnly: Boolean,
+    channelKind: String
+  ) {
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
@@ -246,31 +315,55 @@ object ReminderNotifier {
         PendingIntent.getActivity(context, notificationIdFor(dedupeKey), launchIntent, pendingFlags)
       } else null
 
-      val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val soundUri = when {
+        vibrateOnly -> null
+        channelKind == "call" -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        else -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      }
+
+      val channelId = when {
+        vibrateOnly -> VIBRATE_CHANNEL_ID
+        channelKind == "call" -> CALL_CHANNEL_ID
+        else -> URGENT_CHANNEL_ID
+      }
 
       val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        Notification.Builder(context, URGENT_CHANNEL_ID)
+        Notification.Builder(context, channelId)
       } else {
         @Suppress("DEPRECATION")
-        Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH).setSound(soundUri)
+        val legacy = Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
+        if (soundUri != null) {
+          @Suppress("DEPRECATION")
+          legacy.setSound(soundUri)
+        } else {
+          @Suppress("DEPRECATION")
+          legacy.setSound(null)
+        }
+        legacy
       }
 
       val iconRes = context.applicationInfo.icon
+      val category = when (channelKind) {
+        "call" -> Notification.CATEGORY_CALL
+        "message" -> Notification.CATEGORY_MESSAGE
+        else -> Notification.CATEGORY_ALARM
+      }
       builder
         .setSmallIcon(if (iconRes != 0) iconRes else android.R.drawable.ic_lock_idle_alarm)
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(Notification.BigTextStyle().bigText(body))
         .setAutoCancel(true)
-        .setCategory(Notification.CATEGORY_ALARM)
+        .setCategory(category)
 
       if (pi != null) builder.setContentIntent(pi)
       nm.notify(notificationIdFor(dedupeKey), builder.build())
     } catch (_: Throwable) {}
   }
 
-  private fun pulseVibrate(context: Context) {
+  private fun pulseVibrate(context: Context, gentle: Boolean = false) {
     try {
       val v = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
@@ -278,11 +371,12 @@ object ReminderNotifier {
         @Suppress("DEPRECATION")
         context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
       }
+      val pattern = if (gentle) longArrayOf(0L, 240L, 180L, 240L) else longArrayOf(0L, 420L, 200L, 420L)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        v.vibrate(VibrationEffect.createWaveform(longArrayOf(0L, 420L, 200L, 420L), -1))
+        v.vibrate(VibrationEffect.createWaveform(pattern, -1))
       } else {
         @Suppress("DEPRECATION")
-        v.vibrate(longArrayOf(0L, 420L, 200L, 420L), -1)
+        v.vibrate(pattern, -1)
       }
     } catch (_: Throwable) {}
   }
@@ -295,13 +389,14 @@ object ReminderNotifier {
     } catch (_: Throwable) {}
   }
 
-  private fun speakAloud(context: Context, text: String, lang: String) {
+  private fun speakAloud(context: Context, text: String, lang: String, volumeScale: Float = 1.0f) {
     mainHandler.post {
       pendingSpeechText = text
       pendingSpeechLang = lang
+      pendingSpeechVol = volumeScale
       val existing = ttsEngine
       if (existing != null && ttsReady) {
-        speakNow(existing, text, lang)
+        speakNow(existing, text, lang, volumeScale)
         return@post
       }
       if (existing == null) {
@@ -310,8 +405,9 @@ object ReminderNotifier {
             ttsReady = true
             val pText = pendingSpeechText
             val pLang = pendingSpeechLang
+            val pVol = pendingSpeechVol
             if (!pText.isNullOrBlank()) {
-              ttsEngine?.let { speakNow(it, pText, pLang) }
+              ttsEngine?.let { speakNow(it, pText, pLang, pVol) }
             }
           }
         }
@@ -319,13 +415,16 @@ object ReminderNotifier {
     }
   }
 
-  private fun speakNow(engine: TextToSpeech, text: String, lang: String) {
+  private fun speakNow(engine: TextToSpeech, text: String, lang: String, volumeScale: Float = 1.0f) {
     try {
       val locale = if (lang == "te") Locale("te", "IN") else Locale("en", "IN")
       engine.language = locale
       engine.setSpeechRate(0.94f)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "cc-rem-" + System.currentTimeMillis())
+        val params = Bundle().apply {
+          putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volumeScale.coerceIn(0.05f, 1.0f))
+        }
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "cc-rem-" + System.currentTimeMillis())
       } else {
         @Suppress("DEPRECATION")
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null)
@@ -482,7 +581,7 @@ import java.util.Locale
 class BackgroundReminderService : Service() {
   companion object {
     private const val SERVICE_NOTIF_ID = 9042
-    private const val POLL_INTERVAL_MS = 8_000L
+    private const val POLL_INTERVAL_MS = 3_000L
     private const val UPCOMING_SYNC_INTERVAL_MS = 90_000L
 
     @Volatile
@@ -637,6 +736,11 @@ class BackgroundReminderService : Service() {
     val json = JSONObject(raw)
     val latestId = json.optLong("latestEventId", afterId)
     if (latestId > afterId) ReminderStorage.setLastEventId(this, latestId)
+    if (json.has("soundVolume") || json.has("heartSafeMode")) {
+      val hSafe = json.optBoolean("heartSafeMode", ReminderStorage.isHeartSafeMode(this))
+      val sVol = if (json.has("soundVolume")) json.optInt("soundVolume", 100) else ReminderStorage.getSoundVolume(this)
+      ReminderStorage.saveSoundSettings(this, hSafe, sVol)
+    }
 
     val events = json.optJSONArray("events") ?: return
     for (i in 0 until events.length()) {
@@ -759,6 +863,83 @@ class BackgroundReminderService : Service() {
           val body = "$medName$seniorBit · $outcomeWord"
           ReminderNotifier.showAndSpeak(this, "handled:$alertId:$medStatus", "Update · $actorName", body, spoken, ev.toString())
         }
+        "call:invite" -> {
+          val call = ev.optJSONObject("call") ?: continue
+          val callId = call.optLong("id", 0L)
+          val callStatus = call.optString("status", "RINGING")
+          if (callId <= 0L || callStatus != "RINGING") continue
+          val callerName = call.optString("callerName", "Family member")
+          val callType = call.optString("callType", "VIDEO")
+          val kindLabel = if (callType == "VIDEO") "Video Call" else "Voice Call"
+          val spoken = "Incoming $kindLabel from $callerName."
+          ReminderNotifier.showAndSpeak(
+            this,
+            "call:$callId",
+            "Incoming $kindLabel · $callerName",
+            "$callerName is calling you on CareCircle",
+            spoken,
+            ev.toString(),
+            forceSpeak = true,
+            channelKind = "call"
+          )
+        }
+        "call:status" -> {
+          val call = ev.optJSONObject("call")
+          val callId = call?.optLong("id", 0L) ?: 0L
+          val callStatus = call?.optString("status", "") ?: ""
+          if (callId > 0L && callStatus != "RINGING") {
+            ReminderNotifier.cancelNotification(this, "call:$callId")
+            BackgroundReminderModule.emitReminderEvent(ev.toString())
+          }
+        }
+        "chat:message" -> {
+          val msg = ev.optJSONObject("message") ?: continue
+          val msgId = msg.optLong("id", 0L)
+          if (msgId <= 0L) continue
+          val senderName = msg.optString("senderName", "Family member")
+          val msgKind = msg.optString("kind", "TEXT")
+          val rawBody = msg.optString("body", "").trim()
+          val isSystemSummary = rawBody.startsWith("🩺 Alert Handled by") ||
+            rawBody.startsWith("🩺 Appointment Alert") ||
+            rawBody.startsWith("🕒 Upcoming Appointment") ||
+            rawBody.startsWith("📅 Appointment Scheduled") ||
+            rawBody.startsWith("💸 Care Expense Added") ||
+            rawBody.startsWith("📎 Medical Document Shared")
+          if (isSystemSummary) continue
+          val preview = when (msgKind) {
+            "IMAGE" -> "Sent a photo"
+            "VIDEO" -> "Sent a video"
+            "AUDIO" -> "Sent a voice message"
+            "DOCUMENT" -> msg.optString("mediaName", "").ifBlank { "Sent a document" }
+            else -> rawBody.ifBlank { "New message" }
+          }
+          val spoken = "$senderName says: $preview"
+          ReminderNotifier.showAndSpeak(
+            this,
+            "chat:$msgId",
+            "Message · $senderName",
+            preview,
+            spoken,
+            ev.toString(),
+            forceSpeak = false,
+            channelKind = "message"
+          )
+        }
+        "alert:voice_notice" -> {
+          val noticeKind = ev.optString("noticeKind", "NOTICE")
+          val eventIdVal = ev.optLong("eventId", System.currentTimeMillis())
+          val nTitle = ev.optString("title", "CareCircle Alert")
+          val nBody = ev.optString("body", "")
+          val spoken = ev.optString("spokenText", nTitle)
+          ReminderNotifier.showAndSpeak(
+            this,
+            "notice:$noticeKind:$eventIdVal",
+            nTitle,
+            nBody,
+            spoken,
+            ev.toString()
+          )
+        }
       }
     }
   }
@@ -862,10 +1043,12 @@ class BackgroundReminderModule(reactContext: ReactApplicationContext) : ReactCon
     enabled: Boolean,
     ttsEnabled: Boolean,
     lang: String,
-    familyName: String?
+    familyName: String?,
+    heartSafeMode: Boolean,
+    soundVolume: Int
   ) {
     val appCtx = reactApplicationContext.applicationContext
-    ReminderStorage.saveConfig(appCtx, apiBase, deviceToken, enabled, ttsEnabled, lang, familyName)
+    ReminderStorage.saveConfig(appCtx, apiBase, deviceToken, enabled, ttsEnabled, lang, familyName, heartSafeMode, soundVolume)
     if (ReminderStorage.isEnabled(appCtx)) {
       BackgroundReminderService.ensureStarted(appCtx)
       val cached = ReminderStorage.getUpcomingJson(appCtx)

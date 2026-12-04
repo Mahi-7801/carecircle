@@ -41,8 +41,18 @@ export function DeviceReminderStatusCard() {
             </T>
             <Badge label={upcomingItems.length > 0 ? `${upcomingItems.length} due/24h` : 'LIVE'} tone="success" />
           </View>
-          <T size="xs" color={colors.textMuted} style={{ marginTop: 3, lineHeight: 17 }}>
-            {t('login.bgActiveDesc', { family: pairInfo.familyName ?? t('common.appName') })}
+          {Boolean(pairInfo.phoneCode) && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
+              <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: '#86EFAC' }}>
+                <T size="xs" bold color="#166534">{`${t('heart.phoneCodeLabel')}: ${pairInfo.phoneCode}`}</T>
+              </View>
+            </View>
+          )}
+          <T size="xs" color={colors.textMuted} style={{ marginTop: 4, lineHeight: 17 }}>
+            {t('login.bgActiveDescCalls', {
+              code: pairInfo.phoneCode ?? 'ACTIVE',
+              family: pairInfo.familyName ?? t('common.appName'),
+            })}
           </T>
         </View>
       </View>

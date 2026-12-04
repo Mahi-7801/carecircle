@@ -2,6 +2,7 @@ import { useFocusEffect } from 'expo-router';
 import React, { useCallback, useState } from 'react';
 import { RefreshControl, StyleSheet, Switch, View } from 'react-native';
 
+import { HeartSoundControls } from '../components/HeartSafetyModal';
 import { ProfileAccountEditor } from '../components/ProfileForm';
 import { Button, Card, PageHeader, Screen, SectionTitle, T } from '../components/ui';
 import { useAuth } from '../lib/auth';
@@ -16,14 +17,14 @@ export default function SettingsScreen() {
   const { t, lang, setLang } = useLang();
   const { refreshUser } = useAuth();
   const { requireFeatureOrPrompt } = useBilling();
-  const { nativeSupported: nativeBgSupported, bgEnabled, setBgRemindersEnabled } = useBackgroundReminders();
-  const { ttsEnabled, setTtsEnabled } = useEasyMode();
+  const { nativeSupported: nativeBgSupported, bgEnabled, setBgRemindersEnabled, pairInfo, saveHeartSafetySettings } = useBackgroundReminders();
+  const { ttsEnabled, setTtsEnabled, heartSafeMode, soundVolume } = useEasyMode();
   const [refreshing, setRefreshing] = useState(false);
 
   const onRefresh = useCallback(async (spinner = true) => {
     if (spinner) setRefreshing(true);
     try {
-      await refreshUser().catch(() => {});
+      await refreshUser().catch(() => { });
     } finally {
       setRefreshing(false);
     }
@@ -31,7 +32,7 @@ export default function SettingsScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      void refreshUser().catch(() => {});
+      void refreshUser().catch(() => { });
     }, [refreshUser])
   );
 
@@ -65,6 +66,11 @@ export default function SettingsScreen() {
             <T size="xs" color={colors.textMuted} style={{ marginTop: 2 }}>
               {nativeBgSupported ? t('profile.bgActive') : t('profile.bgNeedsPrebuild')}
             </T>
+            {Boolean(pairInfo?.phoneCode) && (
+              <T size="xs" semibold color={colors.primaryDark} style={{ marginTop: 2 }}>
+                {`${t('heart.phoneCodeLabel')}: ${pairInfo?.phoneCode}`}
+              </T>
+            )}
           </View>
           <Switch
             value={bgEnabled}
@@ -74,6 +80,16 @@ export default function SettingsScreen() {
             }}
             trackColor={{ false: colors.borderStrong, true: colors.primaryLight }}
             thumbColor={bgEnabled ? colors.primary : '#F3F4F6'}
+          />
+        </View>
+        <View style={styles.divider} />
+        <View style={{ paddingVertical: spacing.sm }}>
+          <HeartSoundControls
+            heartSafeMode={heartSafeMode}
+            soundVolume={soundVolume}
+            onSave={async (next) => {
+              await saveHeartSafetySettings(next).catch(() => { });
+            }}
           />
         </View>
       </Card>

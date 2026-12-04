@@ -1,13 +1,14 @@
 import { useFocusEffect } from 'expo-router';
 import React, { useCallback, useState } from 'react';
-import { Modal, RefreshControl, ScrollView, View } from 'react-native';
+import { RefreshControl, ScrollView, View } from 'react-native';
 
+import { DateField, TimeField } from '../components/DateTimePickers';
 import { EmptyCard, FeatureHeader, InfoRow, SectionCard } from '../components/FeatureShell';
-import { Badge, Button, Card, ErrorView, Input, Loading, Screen, Select, T } from '../components/ui';
+import { Badge, Button, Card, ErrorView, Input, Loading, ModalSheet, Screen, Select, T } from '../components/ui';
 import { api, errorMessage } from '../lib/api';
 import { getCached, readCache, setCache } from '../lib/cache';
 import { useFamily } from '../lib/family';
-import { formatDateTime } from '../lib/format';
+import { formatDateTime, todayISO } from '../lib/format';
 import { useLang } from '../lib/lang';
 import { colors, spacing } from '../lib/theme';
 import type { CareShift, ListResponse } from '../lib/types';
@@ -28,8 +29,10 @@ export default function RosterScreen() {
   const [formOpen, setFormOpen] = useState(false);
   const [handover, setHandover] = useState<CareShift | null>(null);
   const [memberId, setMemberId] = useState('');
-  const [startsAt, setStartsAt] = useState('');
-  const [endsAt, setEndsAt] = useState('');
+  const [startDate, setStartDate] = useState(todayISO());
+  const [startTime, setStartTime] = useState('09:00');
+  const [endDate, setEndDate] = useState(todayISO());
+  const [endTime, setEndTime] = useState('17:00');
   const [notes, setNotes] = useState('');
   const [toMember, setToMember] = useState('');
   const [handoverNotes, setHandoverNotes] = useState('');
@@ -56,14 +59,28 @@ export default function RosterScreen() {
 
   useFocusEffect(useCallback(() => { void load(true); }, [load]));
 
+  const openModal = () => {
+    const today = todayISO();
+    setStartDate(today);
+    setStartTime('09:00');
+    setEndDate(today);
+    setEndTime('17:00');
+    setFormOpen(true);
+  };
+
   const save = async () => {
-    if (!familyId || !memberId || !startsAt || !endsAt) return;
+    if (!familyId || !memberId || !startDate || !startTime || !endDate || !endTime) return;
     setBusy(true);
     try {
       await api.post(`/families/${familyId}/shifts`, {
-        memberId: Number(memberId), startsAt: startsAt.replace('T', ' '), endsAt: endsAt.replace('T', ' '), notes: notes.trim() || undefined,
+        memberId: Number(memberId),
+        startsAt: `${startDate} ${startTime}`,
+        endsAt: `${endDate} ${endTime}`,
+        notes: notes.trim() || undefined,
       });
-      setFormOpen(false); setStartsAt(''); setEndsAt(''); setNotes(''); await load();
+      setFormOpen(false);
+      setNotes('');
+      await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }
   };
@@ -90,7 +107,15 @@ export default function RosterScreen() {
 
   return (
     <Screen scroll={false} padded={false}>
-      <FeatureHeader title={t('roster.title')} subtitle="Plan who is caring, and when" icon="calendar" tone="blue" refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} action={{ label: t('roster.add'), icon: 'add', onPress: () => setFormOpen(true) }} />
+      <FeatureHeader
+        title={t('roster.title')}
+        subtitle="Plan who is caring, and when"
+        icon="calendar"
+        tone="blue"
+        refreshing={refreshing}
+        onRefresh={() => { setRefreshing(true); void load(true); }}
+        action={{ label: t('roster.add'), icon: 'add', onPress: openModal }}
+      />
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: spacing.xxl }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} tintColor="#6D28D9" />}>
         {toast && <Card style={{ backgroundColor: colors.successLight, marginBottom: spacing.md }}><T color="#047857" bold>{toast}</T></Card>}
@@ -119,31 +144,23 @@ export default function RosterScreen() {
         </SectionCard>
       </ScrollView>
 
-      <Modal visible={formOpen} transparent animationType="fade" onRequestClose={() => setFormOpen(false)}>
-        <View style={{ flex: 1, backgroundColor: colors.overlay, justifyContent: 'center', padding: spacing.xl }}>
-          <Card style={{ marginBottom: 0 }}>
-            <T size="lg" bold style={{ marginBottom: spacing.md }}>{t('roster.add')}</T>
-            <Select label={t('common.member')} value={memberId} onChange={setMemberId} options={[{ value: '', label: t('common.select') }, ...members.map((m) => ({ value: String(m.userId), label: m.fullName }))]} />
-            <Input label={t('roster.starts')} value={startsAt} onChangeText={setStartsAt} placeholder="YYYY-MM-DDTHH:MM" icon="time-outline" />
-            <Input label={t('roster.ends')} value={endsAt} onChangeText={setEndsAt} placeholder="YYYY-MM-DDTHH:MM" icon="time-outline" />
-            <Input label={t('roster.notes')} value={notes} onChangeText={setNotes} multiline icon="create-outline" />
-            <Button title={t('common.save')} onPress={save} loading={busy} full />
-            <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
-          </Card>
-        </View>
-      </Modal>
+      <ModalSheet visible={formOpen} onClose={() => setFormOpen(false)} title={t('roster.add')}>
+        <Select label={t('common.member')} value={memberId} onChange={setMemberId} options={[{ value: '', label: t('common.select') }, ...members.map((m) => ({ value: String(m.userId), label: m.fullName }))]} />
+        <DateField label={`${t('roster.starts')} · ${t('common.date')}`} value={startDate} onChange={setStartDate} />
+        <TimeField label={`${t('roster.starts')} · ${t('common.time')}`} value={startTime} targetDate={startDate} onChange={setStartTime} onTimerDateChange={setStartDate} />
+        <DateField label={`${t('roster.ends')} · ${t('common.date')}`} value={endDate} onChange={setEndDate} />
+        <TimeField label={`${t('roster.ends')} · ${t('common.time')}`} value={endTime} targetDate={endDate} onChange={setEndTime} onTimerDateChange={setEndDate} />
+        <Input label={t('roster.notes')} value={notes} onChangeText={setNotes} multiline icon="create-outline" />
+        <Button title={t('common.save')} onPress={save} loading={busy} full />
+        <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
+      </ModalSheet>
 
-      <Modal visible={!!handover} transparent animationType="fade" onRequestClose={() => setHandover(null)}>
-        <View style={{ flex: 1, backgroundColor: colors.overlay, justifyContent: 'center', padding: spacing.xl }}>
-          <Card style={{ marginBottom: 0 }}>
-            <T size="lg" bold style={{ marginBottom: spacing.md }}>{t('roster.handoverTitle')}</T>
-            <Select label={t('roster.handoverTo')} value={toMember} onChange={setToMember} options={[{ value: '', label: t('common.select') }, ...members.map((m) => ({ value: String(m.userId), label: m.fullName }))]} />
-            <Input label={t('common.notes')} value={handoverNotes} onChangeText={setHandoverNotes} multiline icon="create-outline" />
-            <Button title={t('common.save')} onPress={submitHandover} loading={busy} full />
-            <Button title={t('common.cancel')} variant="ghost" onPress={() => setHandover(null)} full style={{ marginTop: spacing.sm }} />
-          </Card>
-        </View>
-      </Modal>
+      <ModalSheet visible={!!handover} onClose={() => setHandover(null)} title={t('roster.handoverTitle')}>
+        <Select label={t('roster.handoverTo')} value={toMember} onChange={setToMember} options={[{ value: '', label: t('common.select') }, ...members.map((m) => ({ value: String(m.userId), label: m.fullName }))]} />
+        <Input label={t('common.notes')} value={handoverNotes} onChangeText={setHandoverNotes} multiline icon="create-outline" />
+        <Button title={t('common.save')} onPress={submitHandover} loading={busy} full />
+        <Button title={t('common.cancel')} variant="ghost" onPress={() => setHandover(null)} full style={{ marginTop: spacing.sm }} />
+      </ModalSheet>
     </Screen>
   );
 }

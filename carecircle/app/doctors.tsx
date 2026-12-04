@@ -82,7 +82,8 @@ export default function DoctorsScreen() {
       if (
         (evt.type === 'doctor:linked' ||
           evt.type === 'alert:appointment' ||
-          evt.type === 'alert:appointment:updated') &&
+          evt.type === 'alert:appointment:updated' ||
+          (evt.type === 'alert:voice_notice' && evt.noticeKind === 'APPOINTMENT_CREATED')) &&
         evt.familyId === familyId
       ) {
         void load(true);
@@ -144,6 +145,9 @@ export default function DoctorsScreen() {
           remindBeforeMin,
           reason: apptReason.trim() || undefined,
         });
+        setToast(t('doc.savedFamilyVoice'));
+      } else {
+        setToast(t('common.saved'));
       }
       setFormOpen(false);
       setName(''); setSpecialty(''); setHospital(''); setPhone(''); setEmail(''); setApptReason('');
@@ -166,6 +170,7 @@ export default function DoctorsScreen() {
       });
       setScheduleDoc(null);
       setApptReason('');
+      setToast(t('appt.savedFamilyVoice'));
       await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }

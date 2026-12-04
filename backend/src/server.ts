@@ -3,6 +3,7 @@ import { env } from './config/env.js';
 import { pool } from './config/db.js';
 import { attachRealtimeServer, stopRealtimeServer } from './realtime/hub.js';
 import { ensureBillingSchema } from './utils/billingSchema.js';
+import { ensureCareModuleSchema } from './utils/careModuleSchema.js';
 import { ensureChatSchema } from './utils/chatSchema.js';
 import { ensureDeviceReminderSchema } from './utils/deviceReminders.js';
 import { ensureDoctorLinkSchema } from './utils/doctorLink.js';
@@ -30,6 +31,7 @@ async function main(): Promise<void> {
   await ensureChatSchema();
   await ensureDoctorLinkSchema();
   await ensureDeviceReminderSchema();
+  await ensureCareModuleSchema();
   await ensureBillingSchema();
 
   const app = createApp();

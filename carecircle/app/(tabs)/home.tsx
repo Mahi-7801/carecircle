@@ -23,6 +23,7 @@ import {
 } from '../../components/ui';
 import { api, errorMessage, isApiError } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
+import { useBackgroundReminders } from '../../lib/backgroundReminders';
 import { useBilling } from '../../lib/billing';
 import { getCached, readCache, setCache } from '../../lib/cache';
 import { useFamily } from '../../lib/family';
@@ -164,6 +165,7 @@ export default function HomeScreen() {
   const currentUserId = user?.id ?? 0;
   const { family, familyId, families, selectFamily, loading: familyLoading } = useFamily();
   const { t } = useLang();
+  const { heartSafetyCompleted } = useBackgroundReminders();
   const { sosBusy, triggerInstantSos, lastSosError } = usePowerSos();
   const { inbox, unreadChatCount, connected, subscribe } = useRealtime();
   const { entitlement, openPlansModal, requireFeatureOrPrompt } = useBilling();
@@ -287,8 +289,15 @@ export default function HomeScreen() {
       setOverview(data);
       setFreshKey(`${familyId}:${currentUserId}`);
       setError(null);
+      const nowMs = Date.now();
       const urgentIds = (data.activeAlerts ?? [])
-        .filter((a) => a.status === 'PENDING' || a.status === 'ESCALATED')
+        .filter((a) => {
+          if (a.status === 'PENDING' && a.scheduledAt) {
+            const sd = toDate(a.scheduledAt);
+            if (isValidDate(sd) && sd.getTime() > nowMs) return false;
+          }
+          return a.status === 'PENDING' || a.status === 'ESCALATED';
+        })
         .map((a) => a.id);
       if (knownUrgentIdsRef.current === null) {
         knownUrgentIdsRef.current = new Set(urgentIds);
@@ -571,7 +580,12 @@ export default function HomeScreen() {
   if (error && !overview) return <Screen><ErrorView error={error} retry={() => load()} /></Screen>;
 
   const o = overview;
-  const alertCount = o?.activeAlerts.length ?? 0;
+  const visibleActiveAlerts = (o?.activeAlerts ?? []).filter((al) => {
+    if (al.status !== 'PENDING' || !al.scheduledAt) return true;
+    const d = toDate(al.scheduledAt);
+    return !isValidDate(d) || d.getTime() <= now.getTime();
+  });
+  const alertCount = visibleActiveAlerts.length;
   const todayMeds = o?.todayMedicines ?? [];
   const todayTakenCount = todayMeds.filter((m) => m.status === 'CONFIRMED').length;
   const todayMedPct = todayMeds.length > 0 ? Math.round((todayTakenCount / todayMeds.length) * 100) : 0;
@@ -612,9 +626,13 @@ export default function HomeScreen() {
   const dayShiftCount = (dayReport?.shifts ?? []).length;
   const dayHealthCount = (dayReport?.health ?? []).length;
   const missingRank: Record<string, number> = { ALERT: 0, MEDICINE: 1, APPOINTMENT: 2, CHECKIN: 3, TASK: 4 };
-  const missingItems = [...(dayReport?.missing ?? [])].sort(
-    (a, b) => (missingRank[a.kind] ?? 9) - (missingRank[b.kind] ?? 9)
-  );
+  const missingItems = [...(dayReport?.missing ?? [])]
+    .filter((item) => {
+      const itemDate = (item as { date?: string }).date;
+      if (itemDate && itemDate > todayStr) return false;
+      return true;
+    })
+    .sort((a, b) => (missingRank[a.kind] ?? 9) - (missingRank[b.kind] ?? 9));
   const attentionKinds = Array.from(new Set(missingItems.map((m) => m.kind)));
   const filteredMissing = attentionFilter === 'ALL'
     ? missingItems
@@ -634,7 +652,7 @@ export default function HomeScreen() {
   const currentSlotKey = `${familyId}:${user?.id ?? 0}:${todayStr}:${activeCheckInPeriod}`;
   const needsMyActiveCheckIn = !myActiveCheckIn || myActiveCheckIn.status !== 'SUBMITTED';
   const autoAskVisible =
-    Boolean(familyId && user?.id && o && Array.isArray(o.todayCheckIns)) &&
+    Boolean(familyId && user?.id && heartSafetyCompleted && o && Array.isArray(o.todayCheckIns)) &&
     freshKey === `${familyId}:${user?.id ?? 0}` &&
     !switchOpen &&
     needsMyActiveCheckIn &&
@@ -1509,7 +1527,7 @@ export default function HomeScreen() {
           </Pressable>
 
           <Card style={styles.groupedListCard}>
-            {(o?.activeAlerts ?? []).slice(0, 3).map((al, idx, arr) => {
+            {visibleActiveAlerts.slice(0, 3).map((al, idx, arr) => {
               const timerBanner = getAlertTimerBanner(al.deadlineAt, al.status, al.escalationLevel, now, t);
               const isConfirmed = al.status === 'MEDICINE_CONFIRMED';
               return (

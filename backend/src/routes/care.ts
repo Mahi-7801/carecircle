@@ -13,9 +13,9 @@ import {
 import { broadcastToFamily, broadcastToFamilyAndDoctors, broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
 import { ensureDoctorLinkSchema, linkDoctorRecord } from '../utils/doctorLink.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
-import { toUtcIso, tzCalendarParts, utcDateTimeStr, zonedDateTimeToUtc } from '../utils/time.js';
+import { formatTimeLabel, toUtcIso, tzCalendarParts, tzNowParts, utcDateTimeStr, zonedDateTimeToUtc } from '../utils/time.js';
 import { triggerAppointmentReminderCheck } from '../workers/index.js';
-import { emitInsertedChatMessages, insertSosChatMessagesInTx, type SosChatDelivery } from './chat.js';
+import { emitAppointmentChatAlert, emitInsertedChatMessages, insertSosChatMessagesInTx, type SosChatDelivery } from './chat.js';
 
 export const checkInsRouter = Router();
 checkInsRouter.use(requireAuth);
@@ -792,7 +792,7 @@ emergencyRouter.post('/emergency/:eventId/location', async (req, res, next) => {
       eventType: 'alert:sos:location',
       emergencyId: Number(ev.id),
       payload: { type: 'alert:sos:location', familyId: Number(ev.family_id), event: mapped },
-    }).catch(() => {});
+    }).catch(() => { });
     res.json(mapped);
   } catch (err) {
     next(err);
@@ -1095,6 +1095,81 @@ appointmentsRouter.post('/families/:familyId/appointments', requireFamily, async
       doctorUserId: created.doctorUserId ?? null,
       payload: { type: 'schedule:sync', familyId: fa.familyId },
     });
+
+    // Notify & voice-announce to all linked family members right when scheduled (unless immediately due right now)
+    try {
+      const [metaRows] = await pool.execute(
+        `SELECT f.name AS family_name, f.timezone AS family_tz, up.full_name AS actor_name
+         FROM families f
+         LEFT JOIN user_profiles up ON up.user_id = ?
+         WHERE f.id = ?`,
+        [fa.userId, fa.familyId]
+      );
+      const meta = (metaRows as Record<string, any>[])[0] ?? {};
+      const familyName = String(meta.family_name ?? 'CareCircle Family');
+      const familyTz = (meta.family_tz as string | null) ?? 'Asia/Kolkata';
+      const actorName = String(meta.actor_name ?? 'Family member');
+      const datePart = formattedWhen.slice(0, 10);
+      const timePart = formattedWhen.slice(11, 19);
+      const timeLabel = formatTimeLabel(timePart);
+      const apptUtc = zonedDateTimeToUtc(datePart, timePart, familyTz);
+      const diffMs = Date.now() - apptUtc.getTime();
+      const dueImmediately = diffMs >= 0 && diffMs <= 15 * 60_000;
+
+      if (!dueImmediately) {
+        const docLabel = created.doctorName ?? docName ?? 'Doctor';
+        const hospPart = created.hospital ? ` (${created.hospital})` : '';
+        const reasonPart = created.reason ? ` — ${created.reason}` : '';
+        const groupBody = `📅 Appointment Scheduled (${datePart} · ${timeLabel}): ${actorName} scheduled an appointment with ${docLabel}${hospPart}${reasonPart}.`;
+        const doctorBody = `📅 Appointment Scheduled (${datePart} · ${timeLabel}): ${familyName} scheduled an appointment with you${reasonPart}.`;
+        await emitAppointmentChatAlert({
+          familyId: fa.familyId,
+          senderId: fa.userId,
+          doctorUserId: created.doctorUserId ?? null,
+          groupBody,
+          doctorBody,
+        }).catch(() => { });
+
+        await pool.execute(
+          `INSERT IGNORE INTO notification_outbox (family_id, kind, title, body, payload_json, idempotency_key)
+           VALUES (?, 'APPOINTMENT_SCHEDULED', ?, ?, ?, ?)`,
+          [
+            fa.familyId,
+            `Appointment Scheduled — ${docLabel}`,
+            groupBody,
+            JSON.stringify({ appointmentId: id, doctorId: created.doctorId ?? null }),
+            `appt:${id}:scheduled`,
+          ]
+        ).catch(() => { });
+
+        const spokenText = `${actorName} scheduled an appointment for ${familyName} with ${docLabel}${created.hospital ? ` at ${created.hospital}` : ''} on ${datePart} at ${timeLabel}${created.reason ? `. Reason: ${created.reason}` : ''}.`;
+        await publishReminderEvent({
+          familyId: fa.familyId,
+          doctorUserId: created.doctorUserId ?? null,
+          eventType: 'alert:voice_notice',
+          appointmentId: id,
+          payload: {
+            type: 'alert:voice_notice',
+            familyId: fa.familyId,
+            noticeKind: 'APPOINTMENT_CREATED',
+            title: `Appointment Scheduled · ${docLabel}`,
+            body: `${actorName} scheduled ${datePart} · ${timeLabel}${hospPart}`,
+            spokenText,
+            actorName,
+            familyName,
+            doctorName: docLabel,
+            hospital: created.hospital ?? null,
+            reason: created.reason ?? null,
+            dateStr: datePart,
+            timeLabel,
+            route: '/appointments',
+          },
+        }).catch(() => { });
+      }
+    } catch (err) {
+      console.error('[appointment:notify]', (err as Error)?.message ?? err);
+    }
+
     void triggerAppointmentReminderCheck().catch((err) => console.error('[appointment]', err?.message ?? err));
     res.status(201).json(created);
   } catch (err) {

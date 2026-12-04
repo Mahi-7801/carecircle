@@ -112,6 +112,19 @@ export function formatAlertDeadline(
   return toUtcIso(row.deadline_at);
 }
 
+/** Extract family-local date string "YYYY-MM-DD" and full datetime "YYYY-MM-DD HH:MM:SS". */
+export function tzNowParts(timeZone?: string | null, ref: Date = new Date()): {
+  dateStr: string;
+  dateTimeStr: string;
+} {
+  const p = tzCalendarParts(ref, timeZone);
+  const dateStr = `${p.year}-${pad(p.month)}-${pad(p.day)}`;
+  return {
+    dateStr,
+    dateTimeStr: `${dateStr} ${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}`,
+  };
+}
+
 /** Format "HH:MM:SS" or "HH:MM" into a clean 12-hour label like "6:00 PM". */
 export function formatTimeLabel(timeStr: string): string {
   const [hStr = '0', mStr = '00'] = timeStr.split(':');

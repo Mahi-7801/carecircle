@@ -1,5 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { pool } from '../config/db.js';
+import { ensureCareModuleSchema } from './careModuleSchema.js';
 import { ensureDoctorLinkSchema } from './doctorLink.js';
 import { formatTimeLabel, zonedDateTimeToUtc } from './time.js';
 import { hashToken } from './tokens.js';
@@ -7,12 +8,20 @@ import { hashToken } from './tokens.js';
 let schemaPromise: Promise<void> | null = null;
 let lastPruneMs = 0;
 
+export function formatDevicePhoneCode(clientKey: string): string {
+  const digest = createHash('sha256').update(clientKey).digest('hex').slice(0, 8).toUpperCase();
+  return `CC-${digest.slice(0, 4)}-${digest.slice(4, 8)}`;
+}
+
 export interface ActiveDeviceContext {
   id: number;
   userId: number;
   familyId: number | null;
   familyName: string | null;
   userName: string | null;
+  phoneCode: string;
+  heartConditionSafe: boolean;
+  soundVolume: number;
   lastEventId: number;
   memberFamilyIds: number[];
   doctorFamilyIds: number[];
@@ -74,10 +83,13 @@ export async function ensureDeviceReminderSchema(): Promise<void> {
           id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
           family_id      BIGINT UNSIGNED NOT NULL,
           doctor_user_id BIGINT UNSIGNED DEFAULT NULL,
+          target_user_id BIGINT UNSIGNED DEFAULT NULL,
+          exclude_user_id BIGINT UNSIGNED DEFAULT NULL,
           event_type     VARCHAR(48) NOT NULL,
           occurrence_id  BIGINT UNSIGNED DEFAULT NULL,
           appointment_id BIGINT UNSIGNED DEFAULT NULL,
           emergency_id   BIGINT UNSIGNED DEFAULT NULL,
+          call_id        BIGINT UNSIGNED DEFAULT NULL,
           payload_json   JSON NOT NULL,
           created_at     DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
           PRIMARY KEY (id),
@@ -97,6 +109,24 @@ export async function ensureDeviceReminderSchema(): Promise<void> {
           CONSTRAINT fk_dra_event FOREIGN KEY (event_id) REFERENCES device_reminder_events (id) ON DELETE CASCADE
         ) ENGINE=InnoDB
       `);
+      for (const [col, alterSql] of [
+        ['target_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN target_user_id BIGINT UNSIGNED DEFAULT NULL AFTER doctor_user_id'],
+        ['exclude_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN exclude_user_id BIGINT UNSIGNED DEFAULT NULL AFTER target_user_id'],
+        ['call_id', 'ALTER TABLE device_reminder_events ADD COLUMN call_id BIGINT UNSIGNED DEFAULT NULL AFTER emergency_id'],
+      ] as const) {
+        try {
+          const [cols] = await pool.execute(
+            `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'device_reminder_events' AND COLUMN_NAME = ?`,
+            [col]
+          );
+          if (Number((cols as Array<{ c: number }>)[0]?.c ?? 0) === 0) {
+            await pool.execute(alterSql);
+          }
+        } catch {
+          /* ignore concurrent alteration */
+        }
+      }
     })().catch((err) => {
       schemaPromise = null;
       throw err;
@@ -155,13 +185,17 @@ export async function pairDeviceReminderToken(params: {
   expoPushToken?: string | null;
 }): Promise<{
   token: string;
+  userId: number;
+  phoneCode: string;
   enabled: boolean;
   familyId: number | null;
   familyName: string | null;
   userName: string | null;
+  heartSafeMode: boolean;
+  soundVolume: number;
   latestEventId: number;
 }> {
-  await ensureDeviceReminderSchema();
+  await Promise.all([ensureDeviceReminderSchema(), ensureCareModuleSchema()]);
   const rawToken = randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
   const enabled = params.enabled !== false;
@@ -194,15 +228,33 @@ export async function pairDeviceReminderToken(params: {
     ]
   );
 
-  const [profRows] = await pool.execute('SELECT full_name FROM user_profiles WHERE user_id = ? LIMIT 1', [params.userId]);
-  const userName = (profRows as Array<{ full_name: string | null }>)[0]?.full_name ?? null;
+  const [profRows] = await pool.execute(
+    'SELECT full_name, heart_condition_safe, sound_volume FROM user_profiles WHERE user_id = ? LIMIT 1',
+    [params.userId]
+  );
+  const prof = (profRows as Array<{
+    full_name: string | null;
+    heart_condition_safe?: number;
+    sound_volume?: number;
+  }>)[0];
+  const heartSafeMode = Boolean(prof?.heart_condition_safe ?? 0);
+  const soundVolume =
+    prof?.sound_volume === null || prof?.sound_volume === undefined
+      ? heartSafeMode
+        ? 0
+        : 100
+      : Math.max(0, Math.min(100, Number(prof.sound_volume)));
 
   return {
     token: rawToken,
+    userId: params.userId,
+    phoneCode: formatDevicePhoneCode(params.clientKey),
     enabled,
     familyId: resolved.familyId,
     familyName: resolved.familyName,
-    userName,
+    userName: prof?.full_name ?? null,
+    heartSafeMode,
+    soundVolume,
     latestEventId,
   };
 }
@@ -250,11 +302,12 @@ export async function revokeDeviceReminderByToken(rawToken: string): Promise<boo
 export async function findActiveDeviceByToken(rawToken: string): Promise<ActiveDeviceContext | null> {
   const clean = rawToken.trim();
   if (clean.length < 32) return null;
-  await ensureDeviceReminderSchema();
+  await Promise.all([ensureDeviceReminderSchema(), ensureCareModuleSchema()]);
 
   const [rows] = await pool.execute(
-    `SELECT d.id, d.user_id, d.family_id, d.last_event_id, d.enabled,
-            u.status AS user_status, p.full_name AS user_name, f.name AS family_name
+    `SELECT d.id, d.user_id, d.family_id, d.client_key, d.last_event_id, d.enabled,
+            u.status AS user_status, p.full_name AS user_name,
+            p.heart_condition_safe, p.sound_volume, f.name AS family_name
      FROM device_reminder_tokens d
      JOIN users u ON u.id = d.user_id
      LEFT JOIN user_profiles p ON p.user_id = d.user_id
@@ -279,6 +332,13 @@ export async function findActiveDeviceByToken(rawToken: string): Promise<ActiveD
   const memberFamilyIds = (memRows as Array<{ family_id: number }>).map((r) => Number(r.family_id));
   const doctorFamilyIds = (docRows as Array<{ family_id: number }>).map((r) => Number(r.family_id));
   const allFamilyIds = Array.from(new Set([...memberFamilyIds, ...doctorFamilyIds]));
+  const heartConditionSafe = Boolean(dev.heart_condition_safe ?? 0);
+  const soundVolume =
+    dev.sound_volume === null || dev.sound_volume === undefined
+      ? heartConditionSafe
+        ? 0
+        : 100
+      : Math.max(0, Math.min(100, Number(dev.sound_volume)));
 
   return {
     id: Number(dev.id),
@@ -286,6 +346,9 @@ export async function findActiveDeviceByToken(rawToken: string): Promise<ActiveD
     familyId: dev.family_id ? Number(dev.family_id) : (allFamilyIds[0] ?? null),
     familyName: dev.family_name ? String(dev.family_name) : null,
     userName: dev.user_name ? String(dev.user_name) : null,
+    phoneCode: formatDevicePhoneCode(String(dev.client_key ?? dev.id)),
+    heartConditionSafe,
+    soundVolume,
     lastEventId: Number(dev.last_event_id ?? 0),
     memberFamilyIds,
     doctorFamilyIds,
@@ -295,8 +358,23 @@ export async function findActiveDeviceByToken(rawToken: string): Promise<ActiveD
 
 export function deviceCanReceiveEvent(
   device: ActiveDeviceContext,
-  event: { familyId: number; doctorUserId?: number | null }
+  event: {
+    familyId: number;
+    doctorUserId?: number | null;
+    targetUserId?: number | null;
+    targetUserIds?: number[];
+    excludeUserId?: number | null;
+  }
 ): boolean {
+  if (event.excludeUserId != null && Number(event.excludeUserId) === device.userId) {
+    return false;
+  }
+  if (event.targetUserIds && event.targetUserIds.length > 0) {
+    return event.targetUserIds.includes(device.userId);
+  }
+  if (event.targetUserId != null) {
+    return Number(event.targetUserId) === device.userId;
+  }
   if (device.memberFamilyIds.includes(event.familyId)) return true;
   if (event.doctorUserId != null && Number(event.doctorUserId) === device.userId) return true;
   return false;
@@ -305,24 +383,30 @@ export function deviceCanReceiveEvent(
 export async function recordDeviceReminderEvent(params: {
   familyId: number;
   doctorUserId?: number | null;
+  targetUserId?: number | null;
+  excludeUserId?: number | null;
   eventType: string;
   occurrenceId?: number | null;
   appointmentId?: number | null;
   emergencyId?: number | null;
+  callId?: number | null;
   payload: Record<string, any>;
 }): Promise<number> {
   await ensureDeviceReminderSchema();
   const [res] = await pool.execute(
     `INSERT INTO device_reminder_events
-       (family_id, doctor_user_id, event_type, occurrence_id, appointment_id, emergency_id, payload_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (family_id, doctor_user_id, target_user_id, exclude_user_id, event_type, occurrence_id, appointment_id, emergency_id, call_id, payload_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       params.familyId,
       params.doctorUserId ?? null,
+      params.targetUserId ?? null,
+      params.excludeUserId ?? null,
       params.eventType,
       params.occurrenceId ?? null,
       params.appointmentId ?? null,
       params.emergencyId ?? null,
+      params.callId ?? null,
       JSON.stringify(params.payload),
     ]
   );
@@ -362,6 +446,7 @@ export async function pollDeviceReminderEvents(params: {
     clauses.push(`e.doctor_user_id = ?`);
     sqlParams.push(device.userId);
   }
+  sqlParams.push(device.userId, device.userId);
 
   void pool
     .execute('UPDATE device_reminder_tokens SET last_seen_at = UTC_TIMESTAMP() WHERE id = ?', [device.id])
@@ -376,16 +461,20 @@ export async function pollDeviceReminderEvents(params: {
     `SELECT e.id, e.event_type, e.payload_json,
             occ.status AS occ_status,
             appt.status AS appt_status,
-            ee.status AS sos_status
+            ee.status AS sos_status,
+            cc.status AS call_status
      FROM device_reminder_events e
      LEFT JOIN device_reminder_acks ack ON ack.device_token_id = ? AND ack.event_id = e.id
      LEFT JOIN schedule_occurrences occ ON occ.id = e.occurrence_id
      LEFT JOIN appointments appt ON appt.id = e.appointment_id
      LEFT JOIN emergency_events ee ON ee.id = e.emergency_id
+     LEFT JOIN chat_calls cc ON cc.id = e.call_id
      WHERE e.id > ?
        AND ack.event_id IS NULL
        AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 25 MINUTE)
        AND (${clauses.join(' OR ')})
+       AND (e.target_user_id IS NULL OR e.target_user_id = ?)
+       AND (e.exclude_user_id IS NULL OR e.exclude_user_id != ?)
      ORDER BY e.id ASC
      LIMIT 40`,
     sqlParams
@@ -398,7 +487,7 @@ export async function pollDeviceReminderEvents(params: {
     const eid = Number(raw.id);
     if (eid > latestEventId) latestEventId = eid;
 
-    // Skip stale alarms that have already been resolved/confirmed/completed since emission
+    // Skip stale alarms or calls that have already been resolved/confirmed/answered/ended since emission
     if (raw.event_type === 'alert:medicine' && (raw.occ_status === 'CONFIRMED' || raw.occ_status === 'MISSED' || raw.occ_status === 'CANCELLED')) {
       continue;
     }
@@ -406,6 +495,9 @@ export async function pollDeviceReminderEvents(params: {
       continue;
     }
     if ((raw.event_type === 'alert:sos' || raw.event_type === 'alert:sos:location') && (raw.sos_status === 'RESOLVED' || raw.sos_status === 'FALSE_ALARM')) {
+      continue;
+    }
+    if (raw.event_type === 'call:invite' && raw.call_status && raw.call_status !== 'RINGING') {
       continue;
     }
 

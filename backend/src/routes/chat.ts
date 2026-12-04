@@ -8,7 +8,8 @@ import {
   requireFamilyOrLinkedDoctor,
   type FamilyAccess,
 } from '../middleware/family.js';
-import { broadcastToFamilyAndDoctors, broadcastToUsers, getFamilyPresence } from '../realtime/hub.js';
+import { broadcastToUsers, getFamilyPresence, publishReminderEvent } from '../realtime/hub.js';
+import { triggerOutboxSend } from '../workers/index.js';
 import { requireUserFeature } from '../utils/billing.js';
 import { ensureDoctorLinkSchema } from '../utils/doctorLink.js';
 import { badRequest, notFound, unauthorized } from '../utils/errors.js';
@@ -94,13 +95,69 @@ async function emitMessage(
   familyId: number,
   senderId: number,
   recipientId: number | null,
-  msg: ReturnType<typeof mapMessage>
+  msg: ReturnType<typeof mapMessage>,
+  opts?: { notifyPush?: boolean }
 ): Promise<void> {
   const payload = { type: 'chat:message', familyId, message: msg };
   if (recipientId) {
-    broadcastToUsers([senderId, recipientId], payload);
+    broadcastToUsers([senderId], payload);
+    await publishReminderEvent({
+      familyId,
+      targetUserIds: [recipientId],
+      excludeUserId: senderId,
+      eventType: 'chat:message',
+      payload,
+    });
   } else {
-    await broadcastToFamilyAndDoctors(familyId, payload);
+    await publishReminderEvent({
+      familyId,
+      excludeUserId: senderId,
+      includeExcludeOnUserWs: true,
+      eventType: 'chat:message',
+      payload,
+    });
+  }
+
+  if (opts?.notifyPush !== false) {
+    const preview =
+      msg.kind === 'TEXT'
+        ? (msg.body || 'New message')
+        : msg.kind === 'IMAGE'
+          ? 'Sent a photo'
+          : msg.kind === 'VIDEO'
+            ? 'Sent a video'
+            : msg.kind === 'AUDIO'
+              ? 'Sent a voice message'
+              : msg.kind === 'DOCUMENT'
+                ? (msg.mediaName || 'Sent a document')
+                : (msg.body || 'New message');
+    await pool
+      .execute(
+        `INSERT IGNORE INTO notification_outbox
+           (family_id, user_id, kind, title, body, payload_json, idempotency_key)
+         VALUES (?, ?, 'CHAT_MESSAGE', ?, ?, ?, ?)`,
+        [
+          familyId,
+          recipientId ?? null,
+          String(msg.senderName || 'CareCircle').slice(0, 180),
+          preview.slice(0, 400),
+          JSON.stringify({
+            type: 'chat:message',
+            familyId,
+            messageId: msg.id,
+            senderId,
+            senderName: msg.senderName,
+            kind: msg.kind,
+            excludeUserId: senderId,
+            includeDoctors: recipientId == null,
+            peerId: recipientId ? senderId : 0,
+            route: `/chat/${recipientId ? senderId : 0}`,
+          }),
+          `chat-msg-${msg.id}`,
+        ]
+      )
+      .catch(() => {});
+    void triggerOutboxSend().catch(() => {});
   }
 }
 
@@ -124,7 +181,7 @@ export async function emitAppointmentChatAlert(params: {
     const id = Number((ins as { insertId: number }).insertId);
     const msg = await loadMessageById(id);
     if (msg) {
-      await emitMessage(params.familyId, senderId, recipientId, msg).catch(() => {});
+      await emitMessage(params.familyId, senderId, recipientId, msg, { notifyPush: false }).catch(() => {});
     }
   };
 
@@ -145,19 +202,20 @@ export async function emitAppointmentChatAlert(params: {
 }
 
 /**
- * Post a medicine alert handling update (text + optional proof screenshot image)
- * into Family Group Chat so every member sees the proof and status right away.
+ * Post a family group chat update (text + optional image/document/audio/video attachment)
+ * so every linked member sees the update and optional file right in the Chat Box.
  */
-export async function emitMedicineHandledChatMessage(params: {
+export async function emitFamilyGroupChatMessage(params: {
   familyId: number;
   senderId: number;
   bodyText: string;
+  kind?: 'TEXT' | 'IMAGE' | 'VIDEO' | 'AUDIO' | 'DOCUMENT';
   mediaKey?: string | null;
   mediaName?: string | null;
   mediaMime?: string | null;
   mediaSize?: number | null;
 }): Promise<ReturnType<typeof mapMessage> | null> {
-  const kind = params.mediaKey ? 'IMAGE' : 'TEXT';
+  const kind = params.kind ?? (params.mediaKey ? 'IMAGE' : 'TEXT');
   const [ins] = await pool.execute(
     `INSERT INTO chat_messages (family_id, sender_id, recipient_id, kind, body, media_key, media_name, media_mime, media_size, created_at)
      VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP())`,
@@ -180,9 +238,25 @@ export async function emitMedicineHandledChatMessage(params: {
   );
   const msg = await loadMessageById(id);
   if (msg) {
-    await emitMessage(params.familyId, params.senderId, null, msg).catch(() => {});
+    await emitMessage(params.familyId, params.senderId, null, msg, { notifyPush: false }).catch(() => {});
   }
   return msg;
+}
+
+/**
+ * Post a medicine alert handling update (text + optional proof screenshot image)
+ * into Family Group Chat so every member sees the proof and status right away.
+ */
+export async function emitMedicineHandledChatMessage(params: {
+  familyId: number;
+  senderId: number;
+  bodyText: string;
+  mediaKey?: string | null;
+  mediaName?: string | null;
+  mediaMime?: string | null;
+  mediaSize?: number | null;
+}): Promise<ReturnType<typeof mapMessage> | null> {
+  return emitFamilyGroupChatMessage(params);
 }
 
 export type SosChatDelivery = { recipientId: number | null; messageId: number };
@@ -722,11 +796,42 @@ chatRouter.post('/families/:familyId/calls', requireFamilyOrLinkedDoctor, async 
     const call = (await loadCallById(callId))!;
 
     const event = { type: 'call:invite', familyId: fa.familyId, call };
-    if (calleeId) {
-      broadcastToUsers([calleeId], event);
-    } else {
-      await broadcastToFamilyAndDoctors(fa.familyId, event, fa.userId);
-    }
+    await publishReminderEvent({
+      familyId: fa.familyId,
+      targetUserIds: calleeId ? [calleeId] : undefined,
+      excludeUserId: fa.userId,
+      eventType: 'call:invite',
+      callId: call.id,
+      payload: event,
+    });
+    const callKindLabel = call.callType === 'VIDEO' ? 'Video Call' : 'Voice Call';
+    await pool
+      .execute(
+        `INSERT IGNORE INTO notification_outbox
+           (family_id, user_id, kind, title, body, payload_json, idempotency_key)
+         VALUES (?, ?, 'CALL_INCOMING', ?, ?, ?, ?)`,
+        [
+          fa.familyId,
+          calleeId ?? null,
+          `Incoming ${callKindLabel}`,
+          `${call.callerName} is calling you on CareCircle`,
+          JSON.stringify({
+            type: 'call:invite',
+            kind: 'CALL_INCOMING',
+            familyId: fa.familyId,
+            callId: call.id,
+            callType: call.callType,
+            callerId: call.callerId,
+            callerName: call.callerName,
+            excludeUserId: fa.userId,
+            includeDoctors: calleeId == null,
+            route: `/call/${call.id}`,
+          }),
+          `call-inv-${call.id}`,
+        ]
+      )
+      .catch(() => {});
+    void triggerOutboxSend().catch(() => {});
 
     res.status(201).json({ call });
   } catch (err) {
@@ -764,10 +869,15 @@ chatRouter.post('/calls/:callId/accept', async (req, res, next) => {
     const updated = (await loadCallById(call.id))!;
     const payload = { type: 'call:status', familyId: updated.familyId, call: updated, actorId: r.userId };
     if (updated.calleeId) {
-      broadcastToUsers([updated.callerId, updated.calleeId], payload);
-    } else {
-      await broadcastToFamilyAndDoctors(updated.familyId, payload);
+      broadcastToUsers([updated.callerId], payload);
     }
+    await publishReminderEvent({
+      familyId: updated.familyId,
+      targetUserIds: updated.calleeId ? [updated.calleeId] : undefined,
+      eventType: 'call:status',
+      callId: updated.id,
+      payload,
+    });
     res.json({ call: updated });
   } catch (err) {
     next(err);
@@ -810,12 +920,17 @@ async function finishCall(callId: number, actorId: number, targetStatus: 'DECLIN
 
   const statusPayload = { type: 'call:status', familyId: updated.familyId, call: updated, actorId };
   if (updated.calleeId) {
-    broadcastToUsers([updated.callerId, updated.calleeId], statusPayload);
-  } else {
-    await broadcastToFamilyAndDoctors(updated.familyId, statusPayload);
+    broadcastToUsers([updated.callerId], statusPayload);
   }
+  await publishReminderEvent({
+    familyId: updated.familyId,
+    targetUserIds: updated.calleeId ? [updated.calleeId] : undefined,
+    eventType: 'call:status',
+    callId: updated.id,
+    payload: statusPayload,
+  });
   if (msg) {
-    await emitMessage(updated.familyId, updated.callerId, updated.calleeId ?? null, msg);
+    await emitMessage(updated.familyId, updated.callerId, updated.calleeId ?? null, msg, { notifyPush: false });
   }
   return updated;
 }

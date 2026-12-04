@@ -2,11 +2,66 @@ import { Asset } from 'expo-asset';
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from 'expo-audio';
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
-import { Platform } from 'react-native';
+import { Platform, Vibration } from 'react-native';
 
 export type SoundKind = 'sos' | 'alert' | 'message' | 'call' | 'ringback' | 'confirm';
 
 const SOS_ALARM_DEFAULT_MS = 22_000;
+
+let heartSafeModePref = false;
+let soundVolumePrefPct = 100;
+
+export function isVibrateOnlyActive(): boolean {
+  return soundVolumePrefPct <= 0;
+}
+
+function effectiveSoundScale(isUrgentSos: boolean = false): number {
+  if (soundVolumePrefPct <= 0) return 0;
+  const base = Math.max(0, Math.min(100, soundVolumePrefPct)) / 100;
+  return heartSafeModePref ? base * (isUrgentSos ? 0.45 : 0.72) : base;
+}
+
+export function triggerGentleVibrate(pattern: number[] = [0, 220, 140, 220]): void {
+  try {
+    if (Platform.OS === 'web') {
+      const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { vibrate?: (p: number | number[]) => boolean }) : null;
+      nav?.vibrate?.(pattern);
+    } else {
+      Vibration.vibrate(pattern);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => { });
+    }
+  } catch {
+    /* ignore vibration unsupported */
+  }
+}
+
+export function getSoundPreferences(): { heartSafeMode: boolean; soundVolume: number; vibrateOnly: boolean } {
+  return {
+    heartSafeMode: heartSafeModePref,
+    soundVolume: soundVolumePrefPct,
+    vibrateOnly: isVibrateOnlyActive(),
+  };
+}
+
+export function setSoundPreferences(opts: { heartSafeMode?: boolean; soundVolume?: number }): void {
+  if (opts.heartSafeMode !== undefined) {
+    heartSafeModePref = Boolean(opts.heartSafeMode);
+  }
+  if (opts.soundVolume !== undefined && Number.isFinite(opts.soundVolume)) {
+    soundVolumePrefPct = Math.max(0, Math.min(100, Math.round(opts.soundVolume)));
+  } else if (opts.heartSafeMode === true && opts.soundVolume === undefined) {
+    soundVolumePrefPct = 0;
+  }
+  if (isVibrateOnlyActive()) {
+    try {
+      Speech.stop();
+    } catch {
+      /* ignore */
+    }
+    stopSosAlarm();
+    stopCallRingtone();
+  }
+}
 
 const SOUND_ASSETS: Record<SoundKind, number> = {
   sos: require('../assets/sounds/sos.wav'),
@@ -266,11 +321,13 @@ function playWebSynthTone(ctx: AudioContext, kind: SoundKind): void {
   };
 
   for (const [freq, startOffset, dur] of notes[kind]) {
+    const scale = effectiveSoundScale(kind === 'sos');
+    if (scale <= 0) return;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = kind === 'sos' ? 'sawtooth' : 'sine';
     osc.frequency.setValueAtTime(freq, now + startOffset);
-    const amp = kind === 'sos' ? (sosDuckActive ? 0.08 : 0.65) : VOLUMES[kind] * 0.28;
+    const amp = (kind === 'sos' ? (sosDuckActive ? 0.08 : 0.65) : VOLUMES[kind] * 0.28) * scale;
     gain.gain.setValueAtTime(0.001, now + startOffset);
     gain.gain.exponentialRampToValueAtTime(amp, now + startOffset + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + dur);
@@ -305,6 +362,10 @@ async function tryResumeWebCtx(ctx: AudioContext, maxWaitMs = 90): Promise<boole
 }
 
 async function playOnceWeb(kind: SoundKind): Promise<void> {
+  if (isVibrateOnlyActive()) {
+    triggerGentleVibrate();
+    return;
+  }
   installWebAudioUnlocker();
   const ctx = getWebAudioCtx();
   if (!ctx) return;
@@ -314,11 +375,14 @@ async function playOnceWeb(kind: SoundKind): Promise<void> {
   const unlocked = await tryResumeWebCtx(ctx, 90);
   if (!unlocked) return;
 
+  const scale = effectiveSoundScale(kind === 'sos');
+  if (scale <= 0) return;
+
   const buf = await loadWebAudioBuffer(kind);
   if (buf && ctx.state === 'running') {
     const src = ctx.createBufferSource();
     const gain = ctx.createGain();
-    gain.gain.value = kind === 'sos' ? 2.4 : VOLUMES[kind] * 1.25;
+    gain.gain.value = (kind === 'sos' ? 2.4 : VOLUMES[kind] * 1.25) * scale;
     src.buffer = buf;
     src.connect(gain);
     gain.connect(getWebMasterOut(ctx));
@@ -331,10 +395,15 @@ async function playOnceWeb(kind: SoundKind): Promise<void> {
 }
 
 function playOnceNative(kind: SoundKind): void {
+  const scale = effectiveSoundScale(kind === 'sos');
+  if (scale <= 0) {
+    triggerGentleVibrate();
+    return;
+  }
   try {
     // Fresh player per play avoids stale seekTo(0)/isLoaded issues on repeated triggers
     const player = createAudioPlayer(SOUND_ASSETS[kind]);
-    player.volume = VOLUMES[kind];
+    player.volume = Math.max(0.02, Math.min(1, VOLUMES[kind] * scale));
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
@@ -372,13 +441,15 @@ function setSosAlarmDucked(ducked: boolean): void {
   }
   if (sosNativePlayer) {
     try {
-      sosNativePlayer.volume = ducked ? 0.06 : 1.0;
+      const scale = effectiveSoundScale(true);
+      sosNativePlayer.volume = scale <= 0 ? 0 : ducked ? Math.min(0.06, scale * 0.06) : Math.min(1.0, scale);
     } catch {
       /* ignore */
     }
   }
   if (sosWebGainNode) {
-    const val = ducked ? 0.16 : 2.6;
+    const scale = effectiveSoundScale(true);
+    const val = scale <= 0 ? 0 : (ducked ? 0.16 : 2.6) * scale;
     try {
       if (webCtx) {
         sosWebGainNode.gain.setValueAtTime(val, webCtx.currentTime);
@@ -470,6 +541,16 @@ export async function startSosAlarm(durationMs: number = SOS_ALARM_DEFAULT_MS): 
   sosAlarmActive = true;
   notifySosListeners();
 
+  // Heart Safety Vibrate Only: no sudden loud siren burst on this phone; vibrate gently instead
+  if (isVibrateOnlyActive()) {
+    triggerGentleVibrate([0, 260, 200, 260]);
+    sosHapticTimer = setInterval(() => triggerGentleVibrate([0, 240, 200, 240]), 2800);
+    sosStopTimer = setTimeout(() => {
+      stopSosAlarm();
+    }, safeDurationMs);
+    return;
+  }
+
   triggerHaptic('sos');
   if (Platform.OS !== 'web') {
     sosHapticTimer = setInterval(() => triggerHaptic('sos'), 2500);
@@ -480,6 +561,8 @@ export async function startSosAlarm(durationMs: number = SOS_ALARM_DEFAULT_MS): 
   sosStopTimer = setTimeout(() => {
     stopSosAlarm();
   }, safeDurationMs);
+
+  const scale = effectiveSoundScale(true);
 
   if (Platform.OS === 'web') {
     installWebAudioUnlocker();
@@ -493,7 +576,7 @@ export async function startSosAlarm(durationMs: number = SOS_ALARM_DEFAULT_MS): 
         if (buf && ctx.state === 'running') {
           const src = ctx.createBufferSource();
           const gain = ctx.createGain();
-          gain.gain.value = sosDuckActive ? 0.16 : 2.6; // Boost RMS alarm loudness through DynamicsCompressor limiter
+          gain.gain.value = (sosDuckActive ? 0.16 : 2.6) * scale; // Boost RMS alarm loudness through DynamicsCompressor limiter
           src.buffer = buf;
           src.loop = true;
           src.connect(gain);
@@ -515,10 +598,10 @@ export async function startSosAlarm(durationMs: number = SOS_ALARM_DEFAULT_MS): 
     return;
   }
 
-  // Native iOS / Android: play loud full-volume looping SOS siren continuously for safeDurationMs
+  // Native iOS / Android: play SOS siren scaled by user volume for safeDurationMs
   try {
     const player = createAudioPlayer(SOUND_ASSETS.sos);
-    player.volume = 1.0;
+    player.volume = Math.max(0.02, Math.min(1.0, scale));
     player.loop = true;
     sosNativePlayer = player;
     player.play();
@@ -527,10 +610,14 @@ export async function startSosAlarm(durationMs: number = SOS_ALARM_DEFAULT_MS): 
   }
 }
 
-/** Play one of CareCircle's built-in sound effects reliably (SOS plays >= 20s loud alarm). */
+/** Play one of CareCircle's built-in sound effects reliably (SOS plays >= 20s loud alarm, or gentle vibrate in Heart Safety mode). */
 export async function playSound(kind: SoundKind): Promise<void> {
   if (kind === 'sos') {
     await startSosAlarm(SOS_ALARM_DEFAULT_MS);
+    return;
+  }
+  if (isVibrateOnlyActive()) {
+    triggerGentleVibrate();
     return;
   }
   triggerHaptic(kind);
@@ -546,9 +633,21 @@ async function startLoopingCallTone(kind: 'call' | 'ringback'): Promise<void> {
   if (ringtoneKindActive === kind) return;
   stopCallRingtone();
   ringtoneKindActive = kind;
+  if (isVibrateOnlyActive()) {
+    if (kind === 'call') {
+      triggerGentleVibrate([0, 260, 200, 260]);
+      ringtoneTimer = setInterval(() => {
+        if (ringtoneKindActive === 'call') triggerGentleVibrate([0, 260, 200, 260]);
+      }, 2200);
+    }
+    return;
+  }
   if (kind === 'call') triggerHaptic('call');
   await ensureAudioMode();
   if (ringtoneKindActive !== kind) return;
+
+  const scale = effectiveSoundScale(false);
+  if (scale <= 0) return;
 
   if (Platform.OS === 'web') {
     installWebAudioUnlocker();
@@ -562,7 +661,7 @@ async function startLoopingCallTone(kind: 'call' | 'ringback'): Promise<void> {
         if (buf && ctx.state === 'running') {
           const src = ctx.createBufferSource();
           const gain = ctx.createGain();
-          gain.gain.value = kind === 'call' ? 1.5 : 0.9;
+          gain.gain.value = (kind === 'call' ? 1.5 : 0.9) * scale;
           src.buffer = buf;
           src.loop = true;
           src.connect(gain);
@@ -589,7 +688,7 @@ async function startLoopingCallTone(kind: 'call' | 'ringback'): Promise<void> {
   // Native iOS / Android: loop cleanly + periodic haptic pulse for incoming calls
   try {
     const p = createAudioPlayer(SOUND_ASSETS[kind]);
-    p.volume = VOLUMES[kind];
+    p.volume = Math.max(0.02, Math.min(1, VOLUMES[kind] * scale));
     p.loop = true;
     ringtonePlayer = p;
     p.play();
@@ -664,8 +763,8 @@ async function loadAvailableVoiceLangs(): Promise<string[]> {
       .then((voices) => {
         const list = Array.isArray(voices)
           ? voices
-              .map((v) => (typeof v?.language === 'string' ? v.language.trim() : ''))
-              .filter(Boolean)
+            .map((v) => (typeof v?.language === 'string' ? v.language.trim() : ''))
+            .filter(Boolean)
           : [];
         if (list.length > 0) cachedVoiceLangs = list;
         return list;
@@ -739,6 +838,10 @@ export function speakReminder(
   opts?: { urgent?: boolean; fallbackText?: string; duckAlarm?: boolean }
 ): void {
   if (!voiceEntitlementAllowed && !opts?.urgent) return;
+  if (isVibrateOnlyActive()) {
+    triggerGentleVibrate();
+    return;
+  }
   const clean = text.trim();
   if (!clean) return;
   const seq = ++speechSeq;
@@ -755,8 +858,9 @@ export function speakReminder(
       loadAvailableVoiceLangs(),
       new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 120)),
     ]);
-    if (seq !== speechSeq) return;
+    if (seq !== speechSeq || isVibrateOnlyActive()) return;
     const { speakText, locale } = pickBestSpeechConfig(clean, lang, opts?.fallbackText);
+    const speechVol = Math.max(0.05, Math.min(1.0, effectiveSoundScale(Boolean(opts?.urgent))));
     const restoreAlarm = () => {
       if (shouldDuck && seq === speechSeq && sosAlarmActive) {
         setSosAlarmDucked(false);
@@ -770,7 +874,7 @@ export function speakReminder(
         ...(locale ? { language: locale } : {}),
         rate: 0.94,
         pitch: 1.0,
-        volume: 1.0,
+        volume: speechVol,
         onDone: restoreAlarm,
         onStopped: restoreAlarm,
         onError: restoreAlarm,
@@ -809,6 +913,10 @@ export function scheduleUrgentSosSpeech(
   lang: string = 'en',
   fallbackText?: string
 ): void {
+  if (isVibrateOnlyActive()) {
+    triggerGentleVibrate([0, 260, 200, 260]);
+    return;
+  }
   const clean = text.trim();
   if (!clean) return;
   clearUrgentSosSpeechTimers();

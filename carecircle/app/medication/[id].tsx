@@ -23,7 +23,7 @@ import {
 } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
 import { useFamily } from '../../lib/family';
-import { todayISO } from '../../lib/format';
+import { todayISO, WEEKDAYS } from '../../lib/format';
 import { useLang } from '../../lib/lang';
 import { uploadMedicineImage, type PickedMedicineImage } from '../../lib/medicinePhoto';
 import { colors, spacing } from '../../lib/theme';
@@ -71,7 +71,9 @@ export default function MedicineDetailScreen() {
 
   const [schedTime, setSchedTime] = useState('08:00');
   const [schedRecurrence, setSchedRecurrence] = useState('DAILY');
+  const [schedWeekdays, setSchedWeekdays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
   const [schedStartDate, setSchedStartDate] = useState(() => todayISO());
+  const [schedEndDate, setSchedEndDate] = useState('');
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -166,14 +168,21 @@ export default function MedicineDetailScreen() {
       await api.post(`/medicines/${id}/schedules`, {
         timeOfDay: schedTime,
         recurrence: schedRecurrence,
+        weekdays: schedRecurrence === 'CUSTOM' ? schedWeekdays : undefined,
         startDate: schedStartDate || todayISO(),
+        endDate: schedEndDate || undefined,
       });
       setScheduleOpen(false);
+      setSchedEndDate('');
       setToast(t('common.saved'));
       await load(true);
     } catch (e) {
       setErr(errorMessage(e));
     }
+  };
+
+  const toggleSchedWeekday = (day: number) => {
+    setSchedWeekdays((curr) => (curr.includes(day) ? (curr.length > 1 ? curr.filter((d) => d !== day) : curr) : [...curr, day]));
   };
 
   const deleteSchedule = async (sid: number) => {
@@ -305,7 +314,11 @@ export default function MedicineDetailScreen() {
               </View>
               <View style={styles.schedInfo}>
                 <T bold numberOfLines={1}>{s.label || t('common.time')}</T>
-                <T size="xs" color={colors.textMuted}>{t(`med.${s.recurrence.toLowerCase()}` as never)}</T>
+                <T size="xs" color={colors.textMuted}>
+                  {t(`med.${s.recurrence.toLowerCase()}` as never)}
+                  {s.startDate ? ` · ${String(s.startDate).slice(0, 10)}` : ''}
+                  {s.endDate ? ` → ${String(s.endDate).slice(0, 10)}` : ''}
+                </T>
               </View>
               <Pressable onPress={() => deleteSchedule(s.id)} hitSlop={8} style={styles.trashBtn}>
                 <Ionicons name="trash-outline" size={18} color={colors.danger} />
@@ -366,7 +379,7 @@ export default function MedicineDetailScreen() {
       </ModalSheet>
 
       <ModalSheet visible={scheduleOpen} onClose={() => setScheduleOpen(false)} title={t('med.addSchedule')}>
-        <TimeField label={t('common.time')} value={schedTime} onChange={setSchedTime} />
+        <TimeField label={t('common.time')} value={schedTime} targetDate={schedStartDate} onChange={setSchedTime} onTimerDateChange={setSchedStartDate} />
         <Select
           label={t('med.recurrence')}
           value={schedRecurrence}
@@ -377,7 +390,24 @@ export default function MedicineDetailScreen() {
             { value: 'CUSTOM', label: t('med.custom') },
           ]}
         />
+        {schedRecurrence === 'CUSTOM' && (
+          <View style={styles.weekdays}>
+            {WEEKDAYS.map((label, i) => {
+              const active = schedWeekdays.includes(i + 1);
+              return (
+                <Pressable
+                  key={label}
+                  onPress={() => toggleSchedWeekday(i + 1)}
+                  style={[styles.dayPill, active ? styles.dayPillActive : styles.dayPillIdle]}
+                >
+                  <T size="xs" bold color={active ? colors.white : colors.primaryDark}>{label}</T>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
         <DateField label={t('med.startDate')} value={schedStartDate} onChange={setSchedStartDate} />
+        <DateField label={t('med.endDate')} value={schedEndDate} optional placeholder="Optional" onChange={setSchedEndDate} />
         <Button title={t('common.save')} icon="checkmark" onPress={addSchedule} full />
         <Button title={t('common.cancel')} variant="ghost" onPress={() => setScheduleOpen(false)} full style={{ marginTop: spacing.sm }} />
       </ModalSheet>
@@ -441,4 +471,8 @@ const styles = StyleSheet.create({
   schedBadgeRow: { flexDirection: 'row', marginTop: spacing.sm },
   timeBox: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: colors.primaryLight, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 12 },
   trashBtn: { width: 34, height: 34, borderRadius: 10, backgroundColor: colors.dangerLight, alignItems: 'center', justifyContent: 'center' },
+  weekdays: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginBottom: spacing.md },
+  dayPill: { paddingHorizontal: spacing.md, paddingVertical: spacing.sm, borderRadius: 999 },
+  dayPillActive: { backgroundColor: colors.primary },
+  dayPillIdle: { backgroundColor: colors.primaryLight },
 });

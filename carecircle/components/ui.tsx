@@ -539,6 +539,132 @@ export function Select<T extends string>({
   );
 }
 
+/* ----------------------------------------------------------- ComboSelect */
+
+/** Hybrid dropdown + quick preset chips + custom text input (supports picking OR free typing). */
+export function ComboSelect({
+  label,
+  value,
+  options,
+  onChange,
+  placeholder,
+  icon = 'pricetag-outline',
+  onPresetSelect,
+}: {
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (v: string) => void;
+  placeholder?: string;
+  icon?: React.ComponentProps<typeof Ionicons>['name'];
+  onPresetSelect?: (v: string) => void;
+}) {
+  const { t } = useLang();
+  const [open, setOpen] = React.useState(false);
+  const matched = options.find((o) => o.value === value);
+  const customText = matched ? '' : value;
+
+  const choose = (v: string) => {
+    onChange(v);
+    onPresetSelect?.(v);
+    setOpen(false);
+  };
+
+  return (
+    <View style={styles.inputWrap}>
+      <T size="sm" semibold color={colors.textSecondary}>
+        {label}
+      </T>
+      <Pressable
+        onPress={() => setOpen(true)}
+        style={({ pressed }) => [styles.selectTrigger, pressed && { borderColor: colors.primary }]}
+      >
+        <T color={value ? colors.text : colors.textMuted} numberOfLines={1} style={styles.selectValueText}>
+          {matched?.label ?? (value.trim() ? value : t('common.select'))}
+        </T>
+        <Ionicons name="chevron-down" size={18} color={colors.primary} style={{ flexShrink: 0 }} />
+      </Pressable>
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.comboChipRow}
+        keyboardShouldPersistTaps="handled"
+      >
+        {options.map((o) => {
+          const active = o.value === value;
+          return (
+            <Pressable
+              key={o.value}
+              onPress={() => choose(o.value)}
+              style={({ pressed }) => [styles.comboChip, active && styles.comboChipActive, pressed && styles.pressed]}
+            >
+              <T size="xs" bold={active} color={active ? '#FFFFFF' : colors.primaryDark}>
+                {o.label}
+              </T>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      <View style={[styles.inputBox, { marginTop: 6 }]}>
+        <Ionicons
+          name={icon}
+          size={18}
+          color={!matched && Boolean(value.trim()) ? colors.primary : colors.textMuted}
+          style={[styles.inputIcon, { top: 12 }]}
+        />
+        <TextInput
+          value={customText}
+          onChangeText={(txt) => onChange(txt)}
+          placeholder={placeholder ?? t('common.typeCustomOrPick')}
+          placeholderTextColor="#9CA3AF"
+          style={[
+            styles.input,
+            styles.inputWithIcon,
+            { minHeight: 44, paddingVertical: 8 },
+            !matched && Boolean(value.trim()) ? styles.inputFocused : undefined,
+          ]}
+        />
+      </View>
+
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <View style={styles.modalBackdrop}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setOpen(false)} />
+          <View style={styles.modalBox}>
+            <View style={styles.modalHeader}>
+              <T size="lg" bold style={styles.flex1}>
+                {label}
+              </T>
+              <Pressable onPress={() => setOpen(false)} hitSlop={10} style={styles.modalCloseBtn}>
+                <Ionicons name="close" size={20} color={colors.textMuted} />
+              </Pressable>
+            </View>
+            <ScrollView style={styles.modalList} showsVerticalScrollIndicator={false}>
+              {options.map((o) => {
+                const active = o.value === value;
+                return (
+                  <Pressable
+                    key={o.value}
+                    onPress={() => choose(o.value)}
+                    style={({ pressed }) => [styles.modalItem, active && styles.modalItemActive, pressed && styles.pressed]}
+                  >
+                    <T color={active ? colors.primary : colors.text} bold={active} style={styles.selectValueText}>
+                      {o.label}
+                    </T>
+                    {active && <Ionicons name="checkmark-circle" size={20} color={colors.primary} style={{ flexShrink: 0 }} />}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            <Button title={t('common.close')} variant="secondary" onPress={() => setOpen(false)} full />
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
 /* ---------------------------------------------------------------- Badge */
 
 export function Badge({
@@ -1273,4 +1399,21 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   flex1: { flex: 1 },
+  comboChipRow: {
+    gap: 6,
+    paddingTop: 8,
+    paddingBottom: 2,
+  },
+  comboChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: colors.primarySoft,
+    borderWidth: 1,
+    borderColor: colors.primaryBorder,
+  },
+  comboChipActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
 });

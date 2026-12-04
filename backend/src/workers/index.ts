@@ -4,6 +4,7 @@ import { broadcastToFamily, broadcastToPairedDevices, publishReminderEvent } fro
 import { mapCheckIn } from '../routes/care.js';
 import { emitAppointmentChatAlert } from '../routes/chat.js';
 import { expireDueSubscriptions } from '../utils/billing.js';
+import { ensureCareModuleSchema } from '../utils/careModuleSchema.js';
 import { ensureDeviceReminderSchema } from '../utils/deviceReminders.js';
 import { ensureDoctorLinkSchema } from '../utils/doctorLink.js';
 import { formatTimeLabel, tzCalendarParts, utcDateTimeStr, zonedDateTimeToUtc } from '../utils/time.js';
@@ -32,6 +33,8 @@ const HORIZON_HOURS = 24; // generate occurrences up to 24h ahead
 let timers: NodeJS.Timeout[] = [];
 let medDueBusy = false;
 let apptDueBusy = false;
+let taskDueBusy = false;
+let outboxBusy = false;
 
 async function runDueMedicineGuard(): Promise<void> {
   if (medDueBusy) return;
@@ -53,12 +56,33 @@ async function runDueAppointmentGuard(): Promise<void> {
   }
 }
 
+async function runDueTaskGuard(): Promise<void> {
+  if (taskDueBusy) return;
+  taskDueBusy = true;
+  try {
+    await dueTaskReminderWorker();
+  } finally {
+    taskDueBusy = false;
+  }
+}
+
+async function runOutboxGuard(): Promise<void> {
+  if (outboxBusy) return;
+  outboxBusy = true;
+  try {
+    await outboxSender();
+  } finally {
+    outboxBusy = false;
+  }
+}
+
 export function startWorkers(): void {
   stopWorkers();
   timers.push(setInterval(safeRun(occurrenceGenerator), GENERATOR_INTERVAL_MS));
   timers.push(setInterval(safeRun(runDueMedicineGuard), DUE_REMINDER_INTERVAL_MS));
   timers.push(setInterval(safeRun(runDueAppointmentGuard), DUE_REMINDER_INTERVAL_MS));
-  timers.push(setInterval(safeRun(outboxSender), OUTBOX_INTERVAL_MS));
+  timers.push(setInterval(safeRun(runDueTaskGuard), 15_000));
+  timers.push(setInterval(safeRun(runOutboxGuard), OUTBOX_INTERVAL_MS));
   timers.push(setInterval(safeRun(escalator), ESCALATION_INTERVAL_MS));
   timers.push(setInterval(safeRun(checkInMonitor), CHECKIN_INTERVAL_MS));
   timers.push(setInterval(safeRun(subscriptionExpiryMonitor), CHECKIN_INTERVAL_MS));
@@ -66,8 +90,9 @@ export function startWorkers(): void {
   setTimeout(safeRun(occurrenceGenerator), 2_000).unref?.();
   setTimeout(safeRun(runDueMedicineGuard), 2_500).unref?.();
   setTimeout(safeRun(runDueAppointmentGuard), 2_500).unref?.();
+  setTimeout(safeRun(runDueTaskGuard), 3_000).unref?.();
   console.log(
-    '[workers] started: occurrenceGenerator, dueMedicineReminderWorker (2s), dueAppointmentReminderWorker (2s), outboxSender, escalator, checkInMonitor'
+    '[workers] started: occurrenceGenerator, dueMedicineReminderWorker (2s), dueAppointmentReminderWorker (2s), dueTaskReminderWorker (15s), outboxSender, escalator, checkInMonitor'
   );
 }
 
@@ -85,6 +110,11 @@ export async function triggerOccurrenceGeneration(): Promise<void> {
 /** Trigger an immediate check for due doctor appointments (safe to fire-and-forget on save). */
 export async function triggerAppointmentReminderCheck(): Promise<void> {
   await runDueAppointmentGuard();
+}
+
+/** Flush queued chat/call/alert Expo Push deliveries right away instead of waiting for the 15s interval. */
+export async function triggerOutboxSend(): Promise<void> {
+  await runOutboxGuard();
 }
 
 function safeRun(fn: () => Promise<void>) {
@@ -212,64 +242,103 @@ async function occurrenceGenerator(): Promise<void> {
 // ---------------------------------------------------------------------------
 // 2. Notification outbox sender
 // ---------------------------------------------------------------------------
-async function resolveTargetPushTokens(userId: number | null, familyId: number | null): Promise<Array<{ deviceId: number | null; token: string }>> {
-  const results: Array<{ deviceId: number | null; token: string }> = [];
+interface TargetPushToken {
+  deviceId: number | null;
+  userId: number;
+  token: string;
+  heartSafeMode: boolean;
+  soundVolume: number;
+}
+
+async function resolveTargetPushTokens(
+  userId: number | null,
+  familyId: number | null,
+  excludeUserId?: number | null,
+  includeDoctors?: boolean
+): Promise<TargetPushToken[]> {
+  await ensureCareModuleSchema().catch(() => {});
+  const results: TargetPushToken[] = [];
   const seen = new Set<string>();
 
+  const pushTarget = (row: Record<string, any>, tokRaw: unknown, deviceId: number | null) => {
+    const uid = Number(row.user_id ?? userId ?? 0);
+    if (excludeUserId != null && uid === Number(excludeUserId)) return;
+    const tok = String(tokRaw ?? '').trim();
+    if (!tok || seen.has(tok)) return;
+    seen.add(tok);
+    const heartSafeMode = Boolean(row.heart_condition_safe ?? 0);
+    const soundVolume =
+      row.sound_volume === null || row.sound_volume === undefined
+        ? heartSafeMode
+          ? 0
+          : 100
+        : Math.max(0, Math.min(100, Number(row.sound_volume)));
+    results.push({ deviceId, userId: uid, token: tok, heartSafeMode, soundVolume });
+  };
+
   if (userId) {
+    if (excludeUserId != null && userId === Number(excludeUserId)) return results;
     const [devRows] = await pool.execute(
-      `SELECT id, fcm_token FROM devices WHERE user_id = ? AND status = 'active' AND fcm_token IS NOT NULL AND fcm_token != ''`,
+      `SELECT d.id, d.user_id, d.fcm_token, up.heart_condition_safe, up.sound_volume
+       FROM devices d
+       LEFT JOIN user_profiles up ON up.user_id = d.user_id
+       WHERE d.user_id = ? AND d.status = 'active' AND d.fcm_token IS NOT NULL AND d.fcm_token != ''`,
       [userId]
     );
-    for (const d of devRows as Array<{ id: number; fcm_token: string }>) {
-      const tok = String(d.fcm_token).trim();
-      if (tok && !seen.has(tok)) {
-        seen.add(tok);
-        results.push({ deviceId: Number(d.id), token: tok });
-      }
-    }
+    for (const d of devRows as Record<string, any>[]) pushTarget(d, d.fcm_token, Number(d.id));
+
     const [remRows] = await pool.execute(
-      `SELECT expo_push_token FROM device_reminder_tokens WHERE user_id = ? AND enabled = 1 AND expo_push_token IS NOT NULL AND expo_push_token != ''`,
+      `SELECT drt.user_id, drt.expo_push_token, up.heart_condition_safe, up.sound_volume
+       FROM device_reminder_tokens drt
+       LEFT JOIN user_profiles up ON up.user_id = drt.user_id
+       WHERE drt.user_id = ? AND drt.enabled = 1 AND drt.expo_push_token IS NOT NULL AND drt.expo_push_token != ''`,
       [userId]
     ).catch(() => [[]] as unknown[]);
-    for (const r of remRows as Array<{ expo_push_token: string }>) {
-      const tok = String(r.expo_push_token).trim();
-      if (tok && !seen.has(tok)) {
-        seen.add(tok);
-        results.push({ deviceId: null, token: tok });
-      }
-    }
+    for (const r of remRows as Record<string, any>[]) pushTarget(r, r.expo_push_token, null);
     return results;
   }
 
   if (familyId) {
     const [devRows] = await pool.execute(
-      `SELECT d.id, d.fcm_token
+      `SELECT d.id, d.user_id, d.fcm_token, up.heart_condition_safe, up.sound_volume
        FROM devices d
        JOIN family_members fm ON fm.user_id = d.user_id AND fm.family_id = ? AND fm.status = 'ACTIVE'
+       LEFT JOIN user_profiles up ON up.user_id = d.user_id
        WHERE d.status = 'active' AND d.fcm_token IS NOT NULL AND d.fcm_token != ''`,
       [familyId]
     );
-    for (const d of devRows as Array<{ id: number; fcm_token: string }>) {
-      const tok = String(d.fcm_token).trim();
-      if (tok && !seen.has(tok)) {
-        seen.add(tok);
-        results.push({ deviceId: Number(d.id), token: tok });
-      }
-    }
+    for (const d of devRows as Record<string, any>[]) pushTarget(d, d.fcm_token, Number(d.id));
+
     const [remRows] = await pool.execute(
-      `SELECT drt.expo_push_token
+      `SELECT drt.user_id, drt.expo_push_token, up.heart_condition_safe, up.sound_volume
        FROM device_reminder_tokens drt
        JOIN family_members fm ON fm.user_id = drt.user_id AND fm.family_id = ? AND fm.status = 'ACTIVE'
+       LEFT JOIN user_profiles up ON up.user_id = drt.user_id
        WHERE drt.enabled = 1 AND drt.expo_push_token IS NOT NULL AND drt.expo_push_token != ''`,
       [familyId]
     ).catch(() => [[]] as unknown[]);
-    for (const r of remRows as Array<{ expo_push_token: string }>) {
-      const tok = String(r.expo_push_token).trim();
-      if (tok && !seen.has(tok)) {
-        seen.add(tok);
-        results.push({ deviceId: null, token: tok });
-      }
+    for (const r of remRows as Record<string, any>[]) pushTarget(r, r.expo_push_token, null);
+
+    if (includeDoctors) {
+      const [docDevRows] = await pool.execute(
+        `SELECT d.id, d.user_id, d.fcm_token, up.heart_condition_safe, up.sound_volume
+         FROM devices d
+         JOIN doctors doc ON doc.doctor_user_id = d.user_id AND doc.family_id = ?
+         LEFT JOIN user_profiles up ON up.user_id = d.user_id
+         WHERE d.status = 'active' AND d.fcm_token IS NOT NULL AND d.fcm_token != ''`,
+        [familyId]
+      ).catch(() => [[]] as unknown[]);
+      for (const d of docDevRows as Record<string, any>[]) pushTarget(d, d.fcm_token, Number(d.id));
+
+      const [docRemRows] = await pool.execute(
+        `SELECT drt.user_id, drt.expo_push_token, up.heart_condition_safe, up.sound_volume
+         FROM device_reminder_tokens drt
+         JOIN doctors doc ON doc.doctor_user_id = drt.user_id AND doc.family_id = ?
+         LEFT JOIN user_profiles up ON up.user_id = drt.user_id
+         WHERE drt.enabled = 1 AND drt.expo_push_token IS NOT NULL AND drt.expo_push_token != ''`,
+        [familyId]
+      ).catch(() => [[]] as unknown[]);
+      for (const r of docRemRows as Record<string, any>[]) pushTarget(r, r.expo_push_token, null);
     }
   }
   return results;
@@ -295,9 +364,13 @@ async function outboxSender(): Promise<void> {
 
     try {
       const payload = raw.payload_json ? JSON.parse(String(raw.payload_json)) : {};
+      const excludeUid = payload?.excludeUserId != null ? Number(payload.excludeUserId) : null;
+      const includeDoctors = Boolean(payload?.includeDoctors);
       const tokens = await resolveTargetPushTokens(
         raw.user_id ? Number(raw.user_id) : null,
-        raw.family_id ? Number(raw.family_id) : null
+        raw.family_id ? Number(raw.family_id) : null,
+        excludeUid,
+        includeDoctors
       );
 
       let delivery: SendResult;
@@ -318,6 +391,9 @@ async function outboxSender(): Promise<void> {
             deviceId: t.deviceId,
             title: String(raw.title),
             body: String(raw.body),
+            kind: String(raw.kind ?? ''),
+            heartSafeMode: t.heartSafeMode,
+            soundVolume: t.soundVolume,
             payload,
           });
         }
@@ -378,10 +454,25 @@ async function sendNotification(params: {
   deviceId?: number | null;
   title: string;
   body: string;
+  kind?: string;
+  heartSafeMode?: boolean;
+  soundVolume?: number;
   payload: Record<string, any>;
 }): Promise<SendResult> {
   if (params.fcmToken && (params.fcmToken.startsWith('ExponentPushToken[') || params.fcmToken.startsWith('ExpoPushToken['))) {
     try {
+      const vibrateOnly =
+        Boolean(params.heartSafeMode && (params.soundVolume ?? 0) === 0) ||
+        (params.soundVolume !== undefined && params.soundVolume <= 0);
+      const isCall =
+        params.kind === 'CALL_INCOMING' ||
+        params.payload?.kind === 'CALL_INCOMING' ||
+        params.payload?.type === 'call:invite';
+      const channelId = vibrateOnly
+        ? 'cc_reminders_vibrate'
+        : isCall
+          ? 'cc_reminders_calls'
+          : 'cc_reminders_urgent';
       const resp = await fetch('https://exp.host/--/api/v2/push/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -389,10 +480,14 @@ async function sendNotification(params: {
           to: params.fcmToken,
           title: params.title,
           body: params.body,
-          sound: 'default',
+          sound: vibrateOnly ? null : 'default',
           priority: 'high',
-          channelId: 'cc_reminders_urgent',
-          data: params.payload,
+          channelId,
+          data: {
+            ...params.payload,
+            heartSafeMode: Boolean(params.heartSafeMode),
+            soundVolume: params.soundVolume ?? 100,
+          },
         }),
       });
       if (resp.ok) {
@@ -752,11 +847,91 @@ async function checkInMonitor(): Promise<void> {
         type: 'checkin:updated',
         familyId: Number(r.family_id),
         checkIn: mapCheckIn(r),
-      }).catch(() => {});
+      }).catch(() => { });
     }
     if (Number((notify as { affectedRows: number }).affectedRows ?? 0) > 0) {
       console.log(`[checkInMonitor] ${overdue} check-in(s) marked OVERDUE`);
     }
+  }
+}
+
+async function dueTaskReminderWorker(): Promise<void> {
+  const now = new Date();
+  const [rows] = await pool.execute(
+    `SELECT t.id, t.family_id, t.title, t.priority, t.assigned_to, t.created_by,
+            DATE_FORMAT(t.due_at, '%Y-%m-%d %H:%i:%s') AS due_at_str,
+            f.name AS family_name, f.timezone AS family_tz,
+            sp.full_name AS creator_name
+     FROM care_tasks t
+     JOIN families f ON f.id = t.family_id
+     LEFT JOIN user_profiles sp ON sp.user_id = t.created_by
+     WHERE t.status IN ('TODO','IN_PROGRESS')
+       AND t.due_at IS NOT NULL
+       AND t.reminded_at IS NULL
+       AND t.due_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
+                        AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
+     ORDER BY t.due_at ASC
+     LIMIT 80`
+  ).catch(() => [[]] as unknown[]);
+
+  for (const raw of rows as Record<string, any>[]) {
+    const dueStr = String(raw.due_at_str ?? '');
+    if (dueStr.length < 19) continue;
+    const datePart = dueStr.slice(0, 10);
+    const timePart = dueStr.slice(11, 19);
+    const familyTz = (raw.family_tz as string | null) ?? 'Asia/Kolkata';
+    const dueUtc = zonedDateTimeToUtc(datePart, timePart, familyTz);
+    const lagMs = now.getTime() - dueUtc.getTime();
+    if (lagMs < 0 || lagMs > DUE_REMINDER_WINDOW_MS) continue;
+
+    const taskId = Number(raw.id);
+    const [upd] = await pool.execute(
+      `UPDATE care_tasks SET reminded_at = UTC_TIMESTAMP()
+       WHERE id = ? AND reminded_at IS NULL AND status IN ('TODO','IN_PROGRESS')`,
+      [taskId]
+    );
+    if (Number((upd as { affectedRows: number }).affectedRows ?? 0) !== 1) continue;
+
+    const familyId = Number(raw.family_id);
+    const assignedTo = raw.assigned_to ? Number(raw.assigned_to) : null;
+    const timeLabel = formatTimeLabel(timePart);
+    const creatorName = String(raw.creator_name ?? 'Family member');
+    const title = String(raw.title ?? 'Care task');
+    const spokenText = assignedTo
+      ? `Care task reminder due now at ${timeLabel}. ${title}. Assigned by ${creatorName}.`
+      : `Care task reminder due now at ${timeLabel} for ${String(raw.family_name ?? 'family')}: ${title}.`;
+
+    await pool.execute(
+      `INSERT IGNORE INTO notification_outbox (family_id, user_id, kind, title, body, payload_json, idempotency_key)
+       VALUES (?, ?, 'TASK_DUE', ?, ?, ?, ?)`,
+      [
+        familyId,
+        assignedTo,
+        `Care Task Due — ${title}`,
+        `${title} is due now (${timeLabel}).`,
+        JSON.stringify({ taskId, assignedTo }),
+        `task:${taskId}:due`,
+      ]
+    ).catch(() => { });
+
+    await publishReminderEvent({
+      familyId,
+      targetUserIds: assignedTo ? [assignedTo] : undefined,
+      eventType: 'alert:voice_notice',
+      payload: {
+        type: 'alert:voice_notice',
+        familyId,
+        noticeKind: 'TASK_DUE',
+        title: `Task Due · ${title}`,
+        body: `Due at ${timeLabel} · ${String(raw.priority ?? 'MEDIUM')}`,
+        spokenText,
+        actorName: creatorName,
+        taskTitle: title,
+        priority: String(raw.priority ?? 'MEDIUM'),
+        timeLabel,
+        route: '/tasks',
+      },
+    }).catch(() => { });
   }
 }
 

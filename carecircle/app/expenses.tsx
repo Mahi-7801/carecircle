@@ -1,24 +1,33 @@
 import { useFocusEffect } from 'expo-router';
-import React, { useCallback, useState } from 'react';
-import { Modal, RefreshControl, ScrollView, View } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import { RefreshControl, ScrollView, View } from 'react-native';
 
+import { DateField } from '../components/DateTimePickers';
 import { EmptyCard, FeatureHeader, SectionCard } from '../components/FeatureShell';
-import { Badge, Button, Card, ConfirmDialog, ErrorView, Input, Loading, Screen, Select, T } from '../components/ui';
+import { Badge, Button, Card, ComboSelect, ConfirmDialog, ErrorView, Input, Loading, ModalSheet, Screen, Select, T } from '../components/ui';
 import { api, errorMessage } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { getCached, readCache, setCache } from '../lib/cache';
 import { useFamily } from '../lib/family';
+import { todayISO } from '../lib/format';
 import { useLang } from '../lib/lang';
+import { useRealtime } from '../lib/realtime';
 import { colors, spacing } from '../lib/theme';
 import type { Expense, ExpenseCategory } from '../lib/types';
 
-const CATEGORIES: ExpenseCategory[] = ['MEDICINE', 'DOCTOR', 'HOSPITAL', 'TRAVEL', 'MEDICAL_TESTS', 'OTHER'];
+const PRESET_CATEGORIES: ExpenseCategory[] = ['MEDICINE', 'DOCTOR', 'HOSPITAL', 'TRAVEL', 'MEDICAL_TESTS', 'OTHER'];
 const EMOJI: Record<string, string> = { MEDICINE: '💊', DOCTOR: '🩺', HOSPITAL: '🏥', TRAVEL: '🚗', MEDICAL_TESTS: '🧪', OTHER: '📦' };
 type ExpenseSnap = { items: Expense[]; total: number };
+
+function resolveExpenseCategoryLabel(cat: string, t: (key: string) => string): string {
+  if (PRESET_CATEGORIES.includes(cat)) return t(`exp.category.${cat}` as never);
+  return cat;
+}
 
 export default function ExpensesScreen() {
   const { familyId, members, loading: familyLoading } = useFamily();
   const { user } = useAuth();
+  const { subscribe } = useRealtime();
   const { t } = useLang();
   const cacheKey = familyId ? `expenses:${familyId}` : '';
   const initial = cacheKey ? getCached<ExpenseSnap>(cacheKey) : undefined;
@@ -33,7 +42,7 @@ export default function ExpensesScreen() {
   const [deleteTarget, setDeleteTarget] = useState<Expense | null>(null);
   const [category, setCategory] = useState<ExpenseCategory>('MEDICINE');
   const [amount, setAmount] = useState('');
-  const [spentOn, setSpentOn] = useState(new Date().toISOString().slice(0, 10));
+  const [spentOn, setSpentOn] = useState(todayISO());
   const [paidBy, setPaidBy] = useState('');
   const [description, setDescription] = useState('');
 
@@ -59,8 +68,23 @@ export default function ExpensesScreen() {
 
   useFocusEffect(useCallback(() => { void load(true); }, [load]));
 
+  useEffect(() => {
+    return subscribe((evt) => {
+      if (evt.type === 'alert:voice_notice' && evt.familyId === familyId && evt.noticeKind === 'EXPENSE_ADDED') {
+        void load(true);
+      }
+    });
+  }, [subscribe, familyId, load]);
+
+  const openModal = () => {
+    setPaidBy(String(user?.id ?? members[0]?.userId ?? ''));
+    setSpentOn(todayISO());
+    setFormOpen(true);
+  };
+
   const save = async () => {
     const num = Number(amount);
+    const cleanCat = category.trim() || 'OTHER';
     const payerId = Number(paidBy || user?.id || 0);
     if (!familyId || !Number.isFinite(num) || num <= 0 || !payerId) {
       setToast(t('common.required'));
@@ -69,10 +93,17 @@ export default function ExpensesScreen() {
     setBusy(true);
     try {
       await api.post(`/families/${familyId}/expenses`, {
-        category, amount: num, spentOn, paidBy: payerId,
+        category: cleanCat,
+        amount: num,
+        spentOn,
+        paidBy: payerId,
         description: description.trim() || undefined,
       });
-      setFormOpen(false); setAmount(''); setDescription(''); await load();
+      setFormOpen(false);
+      setAmount('');
+      setDescription('');
+      setToast(t('exp.sharedFamilyNotice'));
+      await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }
   };
@@ -92,7 +123,15 @@ export default function ExpensesScreen() {
 
   return (
     <Screen scroll={false} padded={false}>
-      <FeatureHeader title={t('exp.title')} subtitle="Track shared medical expenses" icon="cash" tone="orange" refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} action={{ label: t('exp.add'), icon: 'add', onPress: () => { setPaidBy(String(user?.id ?? '')); setFormOpen(true); } }} />
+      <FeatureHeader
+        title={t('exp.title')}
+        subtitle="Track & notify family medical expenses"
+        icon="cash"
+        tone="orange"
+        refreshing={refreshing}
+        onRefresh={() => { setRefreshing(true); void load(true); }}
+        action={{ label: t('exp.add'), icon: 'add', onPress: openModal }}
+      />
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: spacing.xxl }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} tintColor="#6D28D9" />}>
         {toast && <Card style={{ backgroundColor: colors.successLight, marginBottom: spacing.md }}><T color="#047857" bold>{toast}</T></Card>}
@@ -106,19 +145,20 @@ export default function ExpensesScreen() {
         <SectionCard title={t('exp.title')} tone="orange">
           {items.length === 0 ? <EmptyCard icon="cash-outline" title={t('exp.empty')} /> : items.map((e) => {
             const payerName = e.paidByName ?? members.find((m) => m.userId === e.paidBy)?.fullName ?? '';
+            const catLabel = resolveExpenseCategoryLabel(e.category, t);
             return (
               <Card key={e.id}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
                   <View style={{ width: 44, height: 44, borderRadius: 14, backgroundColor: colors.warningLight, alignItems: 'center', justifyContent: 'center' }}>
-                    <T size="lg">{EMOJI[e.category] ?? '📦'}</T>
+                    <T size="lg">{EMOJI[e.category] ?? '💸'}</T>
                   </View>
-                  <View style={{ flex: 1 }}>
-                    <T bold numberOfLines={1}>{e.description ?? t(`exp.category.${e.category}` as never)}</T>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <T bold numberOfLines={1}>{e.description ?? catLabel}</T>
                     <T size="sm" color={colors.textMuted} numberOfLines={1}>{e.spentOn}{payerName ? ` · ${payerName}` : ''}</T>
                   </View>
-                  <View style={{ alignItems: 'flex-end' }}>
+                  <View style={{ alignItems: 'flex-end', gap: 4 }}>
                     <T bold color={colors.primary}>₹{Number(e.amount).toFixed(2)}</T>
-                    <Badge label={t(`exp.category.${e.category}` as never)} tone="warning" />
+                    <Badge label={catLabel} tone="warning" />
                   </View>
                 </View>
                 <Button title={t('common.delete')} variant="outline" size="sm" icon="trash" onPress={() => setDeleteTarget(e)} style={{ marginTop: spacing.sm }} />
@@ -128,20 +168,21 @@ export default function ExpensesScreen() {
         </SectionCard>
       </ScrollView>
 
-      <Modal visible={formOpen} transparent animationType="fade" onRequestClose={() => setFormOpen(false)}>
-        <View style={{ flex: 1, backgroundColor: colors.overlay, justifyContent: 'center', padding: spacing.xl }}>
-          <Card style={{ marginBottom: 0 }}>
-            <T size="lg" bold style={{ marginBottom: spacing.md }}>{t('exp.add')}</T>
-            <Select label={t('exp.category')} value={category} onChange={setCategory} options={CATEGORIES.map((c) => ({ value: c, label: `${EMOJI[c]} ${t(`exp.category.${c}` as never)}` }))} />
-            <Input label={t('common.amount')} value={amount} onChangeText={setAmount} keyboardType="decimal-pad" icon="cash-outline" />
-            <Input label={t('exp.spentOn')} value={spentOn} onChangeText={setSpentOn} placeholder="YYYY-MM-DD" icon="calendar-outline" />
-            <Select label={t('exp.paidBy')} value={paidBy} onChange={setPaidBy} options={members.map((m) => ({ value: String(m.userId), label: m.fullName }))} />
-            <Input label={t('common.description')} value={description} onChangeText={setDescription} icon="create-outline" />
-            <Button title={t('common.save')} onPress={save} loading={busy} full />
-            <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
-          </Card>
-        </View>
-      </Modal>
+      <ModalSheet visible={formOpen} onClose={() => setFormOpen(false)} title={t('exp.add')}>
+        <ComboSelect
+          label={t('exp.category')}
+          value={category}
+          onChange={setCategory}
+          options={PRESET_CATEGORIES.map((c) => ({ value: c, label: `${EMOJI[c]} ${t(`exp.category.${c}` as never)}` }))}
+          icon="pricetag-outline"
+        />
+        <Input label={t('common.amount')} value={amount} onChangeText={setAmount} keyboardType="decimal-pad" icon="cash-outline" />
+        <DateField label={t('exp.spentOn')} value={spentOn} onChange={setSpentOn} />
+        <Select label={t('exp.paidBy')} value={paidBy} onChange={setPaidBy} options={members.map((m) => ({ value: String(m.userId), label: m.fullName }))} />
+        <Input label={t('common.description')} value={description} onChangeText={setDescription} icon="create-outline" />
+        <Button title={t('common.save')} onPress={save} loading={busy} full />
+        <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
+      </ModalSheet>
 
       <ConfirmDialog visible={!!deleteTarget} title={t('exp.deleteConfirm')} message={t('common.deleteConfirm')} danger confirmLabel={t('common.delete')} onConfirm={remove} onCancel={() => setDeleteTarget(null)} />
     </Screen>

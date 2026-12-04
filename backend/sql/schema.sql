@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS `user_profiles` (
   `emergency_phone` VARCHAR(20) DEFAULT NULL,
   `easy_mode`    TINYINT(1) NOT NULL DEFAULT 0,
   `tts_enabled`  TINYINT(1) NOT NULL DEFAULT 1,
+  `heart_condition_safe` TINYINT(1) NOT NULL DEFAULT 0,
+  `heart_safety_answered` TINYINT(1) NOT NULL DEFAULT 0,
+  `sound_volume` TINYINT UNSIGNED NOT NULL DEFAULT 100,
   `created_at`   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at`   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
@@ -524,7 +527,7 @@ CREATE TABLE IF NOT EXISTS `health_records` (
   `family_id`      BIGINT UNSIGNED NOT NULL,
   `user_id`        BIGINT UNSIGNED NOT NULL,      -- the person the record belongs to
   `recorded_by`    BIGINT UNSIGNED NOT NULL,
-  `kind`           ENUM('BLOOD_PRESSURE','BLOOD_SUGAR','TEMPERATURE','WEIGHT','HEART_RATE','OTHER') NOT NULL,
+  `kind`           VARCHAR(80) NOT NULL DEFAULT 'OTHER',
   `value_num1`     DECIMAL(10,2) DEFAULT NULL,    -- systolic / primary
   `value_num2`     DECIMAL(10,2) DEFAULT NULL,    -- diastolic / secondary
   `unit`           VARCHAR(30) DEFAULT NULL,
@@ -541,7 +544,7 @@ CREATE TABLE IF NOT EXISTS `health_records` (
 CREATE TABLE IF NOT EXISTS `care_expenses` (
   `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `family_id`    BIGINT UNSIGNED NOT NULL,
-  `category`     ENUM('MEDICINE','DOCTOR','HOSPITAL','TRAVEL','MEDICAL_TESTS','OTHER') NOT NULL DEFAULT 'OTHER',
+  `category`     VARCHAR(80) NOT NULL DEFAULT 'OTHER',
   `amount`       DECIMAL(12,2) NOT NULL,
   `currency`     CHAR(3) NOT NULL DEFAULT 'INR',
   `spent_on`     DATE NOT NULL,
@@ -588,7 +591,7 @@ CREATE TABLE IF NOT EXISTS `medical_documents` (
   `family_id`      BIGINT UNSIGNED NOT NULL,
   `uploaded_by`    BIGINT UNSIGNED NOT NULL,
   `title`          VARCHAR(200) NOT NULL,
-  `category`       ENUM('PRESCRIPTION','REPORT','DISCHARGE','APPOINTMENT','OTHER') NOT NULL DEFAULT 'OTHER',
+  `category`       VARCHAR(80) NOT NULL DEFAULT 'OTHER',
   `file_name`      VARCHAR(255) NOT NULL,
   `storage_key`    VARCHAR(500) NOT NULL,
   `content_type`   VARCHAR(120) DEFAULT NULL,

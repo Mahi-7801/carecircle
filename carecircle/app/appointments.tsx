@@ -80,6 +80,7 @@ export default function AppointmentsScreen() {
       if (
         (evt.type === 'alert:appointment' ||
           evt.type === 'alert:appointment:updated' ||
+          (evt.type === 'alert:voice_notice' && evt.noticeKind === 'APPOINTMENT_CREATED') ||
           evt.type === 'doctor:linked') &&
         evt.familyId === familyId
       ) {
@@ -122,6 +123,7 @@ export default function AppointmentsScreen() {
       setApptTime('18:00');
       setRemindBeforeMin(0);
       setReason('');
+      setToast(t('appt.savedFamilyVoice'));
       await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }

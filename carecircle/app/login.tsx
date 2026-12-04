@@ -1,17 +1,18 @@
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import React, { useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { AuthBackdrop, AuthHero } from '../components/AuthShell';
 import { DeviceReminderStatusCard } from '../components/DeviceReminderStatusCard';
 import { Banner, Button, Card, Input, T } from '../components/ui';
-import { ApiError, errorMessage } from '../lib/api';
+import { api, ApiError, errorMessage } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useLang } from '../lib/lang';
 import { colors, spacing } from '../lib/theme';
 
 export default function LoginScreen() {
+  const { callId } = useLocalSearchParams<{ callId?: string }>();
   const { login } = useAuth();
   const { t } = useLang();
   const [email, setEmail] = useState('');
@@ -31,6 +32,16 @@ export default function LoginScreen() {
     setExpiredAlert(null);
     try {
       const signedUser = await login(email.trim(), password);
+      const pendingCallId = Number(callId ?? 0);
+      if (Number.isFinite(pendingCallId) && pendingCallId > 0 && signedUser.role !== 'admin') {
+        try {
+          await api.post(`/calls/${pendingCallId}/accept`, {});
+          router.replace({ pathname: '/call/[id]', params: { id: String(pendingCallId) } });
+          return;
+        } catch {
+          /* fall back to home if caller already hung up */
+        }
+      }
       router.replace(signedUser.role === 'admin' ? '/(admin)/overview' : '/(tabs)/home');
     } catch (e) {
       if (e instanceof ApiError && (e.code === 'PLAN_EXPIRED' || e.status === 402)) {

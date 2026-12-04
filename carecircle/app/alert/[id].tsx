@@ -327,8 +327,14 @@ export default function AlertDetailScreen() {
       {/* Dashboard status card */}
       <Card accent={a.status === 'MEDICINE_CONFIRMED' ? colors.success : colors.danger}>
         <Row label={t('alert.scheduledAt')} value={a.scheduledAt ? formatTime(a.scheduledAt) : '-'} />
-        <Row label={t('alert.acceptedBy')} value={data.acceptance?.memberName ?? t('alert.status.PENDING')} />
-        {data.acceptance && <Row label={t('alert.acceptedAt')} value={formatDateTime(data.acceptance.acceptedAt)} />}
+        <Row
+          label={t('dash.acceptedBy')}
+          value={
+            data.acceptance?.memberName ??
+            (terminal ? (data.confirmedByName ?? t(`alert.status.${a.status}` as never)) : t('alert.status.PENDING'))
+          }
+        />
+        {data.acceptance && <Row label={t('dash.acceptedAt')} value={formatDateTime(data.acceptance.acceptedAt)} />}
         {lastCall && (
           <>
             <Row label={t('call.outcome')} value={t(`call.outcome.${lastCall.callOutcome ?? lastCall.outcome}` as never)} />

@@ -8,16 +8,42 @@ import { ensureApiBaseReady, getApiBase } from './config';
 import { useEasyMode } from './easy';
 import { useFamily } from './family';
 import { useLang } from './lang';
-import type { DeviceUpcomingScheduleItem } from './types';
+import type { DeviceUpcomingScheduleItem, User } from './types';
+import { HeartSafetyModal } from '../components/HeartSafetyModal';
 
 const CLIENT_ID_KEY = 'cc_client_device_id_v1';
 const BG_ENABLED_KEY = 'cc_bg_reminders_enabled_v1';
 const PAIR_INFO_KEY = 'cc_bg_reminder_pair_v1';
 const UPCOMING_CACHE_KEY = 'cc_bg_reminder_upcoming_v1';
+const HEART_ANSWERED_PREFIX = 'cc_heart_answered_u_';
+
+function readWebHeartAnswered(userId: number): boolean {
+  try {
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(`${HEART_ANSWERED_PREFIX}${userId}`) === '1';
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
+function writeLocalHeartAnswered(userId: number): void {
+  const key = `${HEART_ANSWERED_PREFIX}${userId}`;
+  try {
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, '1');
+    }
+  } catch {
+    /* ignore */
+  }
+  void AsyncStorage.setItem(key, '1').catch(() => {});
+}
 
 export type DevicePairInfo = {
   token: string;
   userId?: number | null;
+  phoneCode?: string | null;
   familyId: number | null;
   familyName: string | null;
   userName: string | null;
@@ -32,6 +58,8 @@ type NativeBackgroundReminderBridge = {
     ttsEnabled: boolean,
     lang: string,
     familyName: string | null,
+    heartSafeMode?: boolean,
+    soundVolume?: number,
   ) => void;
   syncUpcomingJson?: (upcomingJson: string) => void;
   markDelivered?: (dedupeKey: string) => void;
@@ -121,9 +149,13 @@ async function deviceHttp<T>(
 export type PollEventsResponse = {
   ok: boolean;
   serverTimeMs: number;
+  userId?: number | null;
+  phoneCode?: string | null;
   familyId: number | null;
   familyName: string | null;
   userName: string | null;
+  heartSafeMode?: boolean;
+  soundVolume?: number;
   latestEventId: number;
   events: Record<string, any>[];
 };
@@ -145,14 +177,20 @@ export type BackgroundRemindersContextValue = {
   webNotificationPermission: string | null;
   requestWebNotificationPermission: () => Promise<string | null>;
   showWebOSNotification: (title: string, body: string, tag: string) => void;
+  heartSafetyCompleted: boolean;
+  saveHeartSafetySettings: (opts: {
+    heartSafeMode: boolean;
+    soundVolume: number;
+    markAnswered?: boolean;
+  }) => Promise<void>;
 };
 
 const BackgroundRemindersContext = createContext<BackgroundRemindersContextValue | null>(null);
 
 export function BackgroundRemindersProvider({ children }: { children: React.ReactNode }) {
-  const { status, user } = useAuth();
+  const { status, user, patchUser } = useAuth();
   const { familyId } = useFamily();
-  const { ttsEnabled } = useEasyMode();
+  const { ttsEnabled, heartSafeMode, soundVolume, setSoundPrefs } = useEasyMode();
   const { lang } = useLang();
 
   const nativeSupported = Boolean(nativeReminderBridge && typeof nativeReminderBridge.syncConfig === 'function');
@@ -162,6 +200,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
   const [bgEnabled, setBgEnabledState] = useState(true);
   const [pairInfo, setPairInfo] = useState<DevicePairInfo | null>(null);
   const [upcomingItems, setUpcomingItems] = useState<DeviceUpcomingScheduleItem[]>([]);
+  const [localAnswered, setLocalAnswered] = useState<{ userId: number; answered: boolean } | null>(null);
   const [webPerm, setWebPerm] = useState<string | null>(() => {
     if (Platform.OS === 'web' && typeof Notification !== 'undefined') {
       return Notification.permission;
@@ -240,7 +279,14 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
 
   // Sync native Android ForegroundService / BootReceiver / AlarmManager config whenever state changes
   const syncNativeConfig = useCallback(
-    async (info: DevicePairInfo | null, enabled: boolean, tts: boolean, language: string) => {
+    async (
+      info: DevicePairInfo | null,
+      enabled: boolean,
+      tts: boolean,
+      language: string,
+      heartSafe: boolean,
+      volume: number,
+    ) => {
       if (!nativeReminderBridge || typeof nativeReminderBridge.syncConfig !== 'function') return;
       try {
         await ensureApiBaseReady();
@@ -251,6 +297,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
           tts,
           language,
           info?.familyName ?? null,
+          Boolean(heartSafe),
+          Math.max(0, Math.min(100, Math.round(volume))),
         );
       } catch {
         /* ignore native bridge errors */
@@ -259,10 +307,56 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     [],
   );
 
+  // Load per-user local "asked at least once" state (covers already-logged-in cached sessions too)
+  useEffect(() => {
+    const uid = user?.id;
+    if (status !== 'authed' || !uid) {
+      setLocalAnswered(null);
+      return;
+    }
+    if (user.heartSafetyAnswered === true) {
+      writeLocalHeartAnswered(uid);
+      setLocalAnswered({ userId: uid, answered: true });
+      return;
+    }
+    let alive = true;
+    const syncAnswered = readWebHeartAnswered(uid);
+    if (syncAnswered) {
+      setLocalAnswered({ userId: uid, answered: true });
+    }
+    AsyncStorage.getItem(`${HEART_ANSWERED_PREFIX}${uid}`)
+      .then((raw) => {
+        if (!alive) return;
+        setLocalAnswered({ userId: uid, answered: raw === '1' || syncAnswered });
+      })
+      .catch(() => {
+        if (!alive) return;
+        setLocalAnswered({ userId: uid, answered: syncAnswered });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [status, user?.id, user?.heartSafetyAnswered]);
+
+  // Keep per-user heart safety & sound volume synced from signed-in profile
+  useEffect(() => {
+    if (status !== 'authed' || !user) return;
+    if (user.heartConditionSafe !== undefined || user.soundVolume !== undefined) {
+      const nextHeart = Boolean(user.heartConditionSafe ?? false);
+      const nextVol =
+        user.soundVolume === undefined
+          ? nextHeart
+            ? 0
+            : 100
+          : Math.max(0, Math.min(100, Math.round(user.soundVolume)));
+      setSoundPrefs({ heartSafeMode: nextHeart, soundVolume: nextVol });
+    }
+  }, [status, user?.id, user?.heartConditionSafe, user?.soundVolume, setSoundPrefs]);
+
   useEffect(() => {
     if (!ready) return;
-    void syncNativeConfig(pairInfo, bgEnabled, ttsEnabled, lang);
-  }, [ready, pairInfo, bgEnabled, ttsEnabled, lang, syncNativeConfig]);
+    void syncNativeConfig(pairInfo, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume);
+  }, [ready, pairInfo, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume, syncNativeConfig]);
 
   // Ask Android 13+ notification runtime permission cleanly when user has background reminders active
   useEffect(() => {
@@ -323,10 +417,14 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       try {
         const res = await api.post<{
           token: string;
+          userId?: number;
+          phoneCode?: string;
           enabled: boolean;
           familyId: number | null;
           familyName: string | null;
           userName: string | null;
+          heartSafeMode?: boolean;
+          soundVolume?: number;
           latestEventId: number;
         }>('/devices/reminder-pair', {
           clientKey,
@@ -339,7 +437,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
         pairedKeyRef.current = pairSignature;
         const next: DevicePairInfo = {
           token: res.token,
-          userId: user.id,
+          userId: res.userId ?? user.id,
+          phoneCode: res.phoneCode ?? null,
           familyId: res.familyId,
           familyName: res.familyName,
           userName: res.userName,
@@ -384,6 +483,20 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       if (res.latestEventId !== lastEventIdRef.current) {
         updateLastEventId(res.latestEventId, true);
       }
+      const currPair = pairInfoRef.current;
+      if (currPair && ((res.phoneCode && res.phoneCode !== currPair.phoneCode) || (res.userId && res.userId !== currPair.userId))) {
+        await persistPairInfo({
+          ...currPair,
+          ...(res.userId ? { userId: res.userId } : {}),
+          ...(res.phoneCode ? { phoneCode: res.phoneCode } : {}),
+        });
+      }
+      if (res.heartSafeMode !== undefined || res.soundVolume !== undefined) {
+        setSoundPrefs({
+          ...(res.heartSafeMode !== undefined ? { heartSafeMode: res.heartSafeMode } : {}),
+          ...(res.soundVolume !== undefined ? { soundVolume: res.soundVolume } : {}),
+        });
+      }
       return res;
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
@@ -391,7 +504,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       }
       return null;
     }
-  }, [bgEnabled, persistPairInfo, updateLastEventId]);
+  }, [bgEnabled, persistPairInfo, setSoundPrefs, updateLastEventId]);
 
   const ackDeviceEvent = useCallback(async (eventId: number) => {
     const token = pairInfoRef.current?.token;
@@ -417,8 +530,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     setUpcomingItems([]);
     await AsyncStorage.removeItem(UPCOMING_CACHE_KEY).catch(() => {});
     await persistPairInfo(null);
-    await syncNativeConfig(null, false, ttsEnabled, lang);
-  }, [clientKey, lang, persistPairInfo, status, syncNativeConfig, ttsEnabled]);
+    await syncNativeConfig(null, false, ttsEnabled, lang, heartSafeMode, soundVolume);
+  }, [clientKey, heartSafeMode, lang, persistPairInfo, soundVolume, status, syncNativeConfig, ttsEnabled]);
 
   const setBgRemindersEnabled = useCallback(
     async (next: boolean) => {
@@ -431,16 +544,48 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
           await deviceHttp('/devices/reminders/unpair', pairInfoRef.current.token, { method: 'POST' }).catch(() => {});
           await persistPairInfo(null);
         }
-        await syncNativeConfig(pairInfoRef.current, false, ttsEnabled, lang);
+        await syncNativeConfig(pairInfoRef.current, false, ttsEnabled, lang, heartSafeMode, soundVolume);
         return;
       }
       pairedKeyRef.current = null;
       if (status === 'authed' && clientKey && pairInfoRef.current?.token) {
         await api.patch('/devices/reminder-pair', { clientKey, enabled: true, familyId: familyId ?? null }).catch(() => {});
       }
-      await syncNativeConfig(pairInfoRef.current, true, ttsEnabled, lang);
+      await syncNativeConfig(pairInfoRef.current, true, ttsEnabled, lang, heartSafeMode, soundVolume);
     },
-    [clientKey, familyId, lang, persistPairInfo, status, syncNativeConfig, ttsEnabled],
+    [clientKey, familyId, heartSafeMode, lang, persistPairInfo, soundVolume, status, syncNativeConfig, ttsEnabled],
+  );
+
+  const saveHeartSafetySettings = useCallback(
+    async (opts: { heartSafeMode: boolean; soundVolume: number; markAnswered?: boolean }) => {
+      const nextVol = Math.max(0, Math.min(100, Math.round(opts.soundVolume)));
+      setSoundPrefs({ heartSafeMode: opts.heartSafeMode, soundVolume: nextVol });
+      await syncNativeConfig(pairInfoRef.current, bgEnabled, ttsEnabled, lang, opts.heartSafeMode, nextVol);
+      if (status === 'authed' && user?.id) {
+        const shouldMark = opts.markAnswered !== undefined ? opts.markAnswered : true;
+        if (shouldMark) {
+          writeLocalHeartAnswered(user.id);
+          setLocalAnswered({ userId: user.id, answered: true });
+        }
+        const res = await api
+          .patch<{ user: User }>('/auth/me', {
+            heartConditionSafe: opts.heartSafeMode,
+            soundVolume: nextVol,
+            heartSafetyAnswered: shouldMark,
+          })
+          .catch(() => null);
+        if (res?.user) {
+          patchUser(res.user);
+        } else {
+          patchUser({
+            heartConditionSafe: opts.heartSafeMode,
+            soundVolume: nextVol,
+            heartSafetyAnswered: shouldMark,
+          });
+        }
+      }
+    },
+    [bgEnabled, lang, patchUser, setSoundPrefs, status, syncNativeConfig, ttsEnabled, user?.id],
   );
 
   // Sync upcoming schedules whenever the app returns to foreground while paired
@@ -499,6 +644,20 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     }
   }, []);
 
+  const heartCheckChecked = Boolean(user?.id && (user.heartSafetyAnswered === true || localAnswered?.userId === user.id));
+  const heartSafetyCompleted = Boolean(
+    user?.role === 'admin' ||
+    user?.heartSafetyAnswered === true ||
+    (user?.id && localAnswered?.userId === user.id && localAnswered.answered),
+  );
+  const askHeartSafetyFirst =
+    ready &&
+    status === 'authed' &&
+    Boolean(user?.id) &&
+    user?.role !== 'admin' &&
+    heartCheckChecked &&
+    !heartSafetyCompleted;
+
   const value = useMemo<BackgroundRemindersContextValue>(
     () => ({
       nativeSupported,
@@ -517,6 +676,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       webNotificationPermission: webPerm,
       requestWebNotificationPermission,
       showWebOSNotification,
+      heartSafetyCompleted,
+      saveHeartSafetySettings,
     }),
     [
       nativeSupported,
@@ -535,10 +696,24 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       webPerm,
       requestWebNotificationPermission,
       showWebOSNotification,
+      heartSafetyCompleted,
+      saveHeartSafetySettings,
     ],
   );
 
-  return <BackgroundRemindersContext.Provider value={value}>{children}</BackgroundRemindersContext.Provider>;
+  return (
+    <BackgroundRemindersContext.Provider value={value}>
+      {children}
+      <HeartSafetyModal
+        visible={askHeartSafetyFirst}
+        initialHeartSafe={heartSafeMode}
+        initialSoundVolume={soundVolume}
+        onSave={async (next) => {
+          await saveHeartSafetySettings(next);
+        }}
+      />
+    </BackgroundRemindersContext.Provider>
+  );
 }
 
 export function useBackgroundReminders(): BackgroundRemindersContextValue {

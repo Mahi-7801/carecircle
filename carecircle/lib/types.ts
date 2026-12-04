@@ -11,6 +11,9 @@ export interface User {
   timezone?: string;
   easyMode?: boolean;
   ttsEnabled?: boolean;
+  heartConditionSafe?: boolean;
+  heartSafetyAnswered?: boolean;
+  soundVolume?: number;
 }
 
 export interface Family {
@@ -187,6 +190,7 @@ export interface AlertDetail {
   alert: Alert;
   events?: AlertEvent[];
   acceptance?: AlertAcceptance | null;
+  confirmedByName?: string | null;
   calls?: CallRecord[];
   canAccept?: boolean;
 }
@@ -277,13 +281,7 @@ export interface CareTask {
   createdAt?: string;
 }
 
-export type HealthKind =
-  | 'BLOOD_PRESSURE'
-  | 'BLOOD_SUGAR'
-  | 'TEMPERATURE'
-  | 'WEIGHT'
-  | 'HEART_RATE'
-  | 'OTHER';
+export type HealthKind = string;
 
 export interface HealthRecord {
   id: number;
@@ -297,13 +295,7 @@ export interface HealthRecord {
   measuredAt: string;
 }
 
-export type ExpenseCategory =
-  | 'MEDICINE'
-  | 'DOCTOR'
-  | 'HOSPITAL'
-  | 'TRAVEL'
-  | 'MEDICAL_TESTS'
-  | 'OTHER';
+export type ExpenseCategory = string;
 
 export interface Expense {
   id: number;
@@ -328,7 +320,7 @@ export interface CareShift {
   notes?: string | null;
 }
 
-export type DocumentCategory = 'PRESCRIPTION' | 'REPORT' | 'DISCHARGE' | 'APPOINTMENT' | 'OTHER';
+export type DocumentCategory = string;
 
 export interface MedicalDocument {
   id: number;
@@ -743,4 +735,31 @@ export interface AdminFeedbackItem {
   status: 'NEW' | 'REVIEWED' | 'RESOLVED';
   adminNote: string | null;
   createdAt: string | null;
+}
+
+export interface FamilyVoiceNoticeEvent {
+  noticeKind:
+    | 'APPOINTMENT_CREATED'
+    | 'TASK_ASSIGNED'
+    | 'TASK_DUE'
+    | 'EXPENSE_ADDED'
+    | 'DOCUMENT_ADDED'
+    | string;
+  familyId: number;
+  title: string;
+  body: string;
+  spokenText: string;
+  actorName?: string | null;
+  familyName?: string | null;
+  doctorName?: string | null;
+  hospital?: string | null;
+  reason?: string | null;
+  dateStr?: string | null;
+  timeLabel?: string | null;
+  taskTitle?: string | null;
+  priority?: string | null;
+  category?: string | null;
+  amount?: number | null;
+  docTitle?: string | null;
+  route?: string | null;
 }

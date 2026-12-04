@@ -171,32 +171,44 @@ export async function broadcastToFamilyAndDoctors(
 export function broadcastToPairedDevices(params: {
   familyId: number;
   doctorUserId?: number | null;
+  targetUserIds?: number[];
+  excludeUserId?: number | null;
   payload: Record<string, any>;
 }): void {
   for (const ws of deviceClients) {
     const meta = metaBySocket.get(ws);
     if (!meta || meta.kind !== 'device') continue;
-    if (deviceCanReceiveEvent(meta.device, { familyId: params.familyId, doctorUserId: params.doctorUserId })) {
+    if (
+      deviceCanReceiveEvent(meta.device, {
+        familyId: params.familyId,
+        doctorUserId: params.doctorUserId,
+        targetUserIds: params.targetUserIds,
+        excludeUserId: params.excludeUserId,
+      })
+    ) {
       sendJson(ws, params.payload);
     }
   }
 }
 
 /**
- * Record an alert/status event for polling/background devices AND push simultaneously
+ * Record an alert/status/call/chat event for polling/background devices AND push simultaneously
  * to both logged-in user WebSockets and logged-out/paired device WebSockets.
  */
 export async function publishReminderEvent(params: {
   familyId: number;
   doctorUserId?: number | null;
   targetUserIds?: number[];
+  excludeUserId?: number | null;
+  includeExcludeOnUserWs?: boolean;
   eventType: string;
   occurrenceId?: number | null;
   appointmentId?: number | null;
   emergencyId?: number | null;
+  callId?: number | null;
   payload: Record<string, any>;
 }): Promise<number | null> {
-  let targetIds = params.targetUserIds;
+  let targetIds = params.targetUserIds ? [...params.targetUserIds] : undefined;
   if (!targetIds) {
     const [rows] = await pool.execute(
       `SELECT user_id FROM family_members WHERE family_id = ? AND status = 'ACTIVE'`,
@@ -205,25 +217,48 @@ export async function publishReminderEvent(params: {
     targetIds = (rows as Array<{ user_id: number }>).map((r) => Number(r.user_id));
     if (params.doctorUserId != null && !targetIds.includes(Number(params.doctorUserId))) {
       targetIds.push(Number(params.doctorUserId));
+    } else if (params.eventType === 'chat:message' || params.eventType === 'call:invite' || params.eventType === 'call:status') {
+      const [docRows] = await pool.execute(
+        `SELECT doctor_user_id FROM doctors WHERE family_id = ? AND doctor_user_id IS NOT NULL`,
+        [params.familyId]
+      );
+      for (const d of docRows as Array<{ doctor_user_id: number | null }>) {
+        if (d.doctor_user_id != null && !targetIds.includes(Number(d.doctor_user_id))) {
+          targetIds.push(Number(d.doctor_user_id));
+        }
+      }
     }
   }
 
-  const isSosEvent =
+  const wsTargetIds =
+    params.excludeUserId != null && !params.includeExcludeOnUserWs
+      ? targetIds.filter((id) => id !== Number(params.excludeUserId))
+      : targetIds;
+
+  const isAlwaysDelivered =
     params.eventType === 'alert:sos' ||
     params.eventType === 'alert:sos:location' ||
-    params.eventType === 'alert:sos:updated';
+    params.eventType === 'alert:sos:updated' ||
+    params.eventType === 'call:invite' ||
+    params.eventType === 'call:status' ||
+    params.eventType === 'chat:message';
   const bgAllowed =
-    isSosEvent || (await isFamilyFeatureUnlocked(params.familyId, 'backgroundReminders').catch(() => true));
+    isAlwaysDelivered || (await isFamilyFeatureUnlocked(params.familyId, 'backgroundReminders').catch(() => true));
   let eventId: number | null = null;
+  const restrictedTargetId =
+    params.targetUserIds && params.targetUserIds.length === 1 ? Number(params.targetUserIds[0]) : null;
   if (bgAllowed) {
     try {
       eventId = await recordDeviceReminderEvent({
         familyId: params.familyId,
         doctorUserId: params.doctorUserId ?? null,
+        targetUserId: restrictedTargetId,
+        excludeUserId: params.excludeUserId ?? null,
         eventType: params.eventType,
         occurrenceId: params.occurrenceId ?? null,
         appointmentId: params.appointmentId ?? null,
         emergencyId: params.emergencyId ?? null,
+        callId: params.callId ?? null,
         payload: params.payload,
       });
     } catch (err) {
@@ -231,11 +266,13 @@ export async function publishReminderEvent(params: {
     }
   }
 
-  broadcastToUsers(targetIds, params.payload);
+  broadcastToUsers(wsTargetIds, params.payload);
   if (bgAllowed) {
     broadcastToPairedDevices({
       familyId: params.familyId,
       doctorUserId: params.doctorUserId ?? null,
+      targetUserIds: params.targetUserIds,
+      excludeUserId: params.excludeUserId ?? null,
       payload: eventId != null ? { ...params.payload, eventId } : params.payload,
     });
   }

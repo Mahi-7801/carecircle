@@ -11,7 +11,7 @@ import { broadcastToFamily, publishReminderEvent } from '../realtime/hub.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
 import { decodeValidatedImage } from '../utils/images.js';
 import { resolveStoredFilePath, saveMediaAsset } from '../utils/mediaStorage.js';
-import { formatAlertDeadline, toUtcIso } from '../utils/time.js';
+import { formatAlertDeadline, toUtcIso, tzNowParts } from '../utils/time.js';
 import { emitMedicineHandledChatMessage } from './chat.js';
 
 export const alertsRouter = Router();
@@ -150,7 +150,7 @@ alertsRouter.get('/alerts/active', async (req, res, next) => {
   try {
     const r = req as unknown as AuthedRequest;
     const [rows] = await pool.execute(
-      `SELECT a.*, f.name AS family_name, m.name AS medicine_name, m.dosage AS medicine_dosage,
+      `SELECT a.*, f.name AS family_name, f.timezone AS family_tz, m.name AS medicine_name, m.dosage AS medicine_dosage,
               m.food_note AS medicine_food_note, m.image_url AS medicine_image_url,
               m.senior_user_id, sp.full_name AS senior_name, u.phone AS senior_phone,
               occ.status AS occurrence_status,
@@ -168,7 +168,12 @@ alertsRouter.get('/alerts/active', async (req, res, next) => {
        ORDER BY FIELD(a.status,'ESCALATED','FOLLOW_UP_REQUIRED','PENDING','ACCEPTED','CALL_PENDING'), a.scheduled_at`,
       [r.userId]
     );
-    res.json({ items: (rows as Record<string, any>[]).map(mapAlert) });
+    const filtered = (rows as Record<string, any>[]).filter((row) => {
+      if (row.status !== 'PENDING') return true;
+      const localNow = tzNowParts((row.family_tz as string | null) ?? 'Asia/Kolkata').dateTimeStr;
+      return String(row.scheduled_at ?? '').slice(0, 19) <= localNow;
+    });
+    res.json({ items: filtered.map(mapAlert) });
   } catch (err) {
     next(err);
   }
@@ -200,11 +205,24 @@ alertsRouter.get('/alerts/:alertId', async (req, res, next) => {
       [alert.id]
     );
     const acceptance = (accRows as Record<string, any>[])[0];
+    let confirmedByName: string | null = null;
+    if (!acceptance && alert.occurrence_id) {
+      const [logRows] = await pool.execute(
+        `SELECT p.full_name
+         FROM medicine_logs ml
+         LEFT JOIN user_profiles p ON p.user_id = ml.member_id
+         WHERE ml.occurrence_id = ? AND ml.status = 'TAKEN'
+         ORDER BY ml.logged_at DESC LIMIT 1`,
+        [alert.occurrence_id]
+      );
+      confirmedByName = (logRows as Record<string, any>[])[0]?.full_name ?? null;
+    }
     res.json({
       alert: mapAlert(alert),
       acceptance: acceptance
         ? { memberId: acceptance.member_id, memberName: acceptance.full_name ?? 'Family member', acceptedAt: toUtcIso(acceptance.accepted_at) }
         : null,
+      confirmedByName,
       calls: (callRows as Record<string, any>[]).map((c) => ({
         id: c.id,
         memberId: c.member_id,

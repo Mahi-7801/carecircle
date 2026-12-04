@@ -40,6 +40,7 @@ import type {
   ChatPresence,
   CheckIn,
   EmergencyEvent,
+  FamilyVoiceNoticeEvent,
   MedicineReminderEvent,
 } from './types';
 
@@ -101,6 +102,7 @@ export type RealtimeEvent =
     appointmentId: number;
     status?: string;
   }
+  | { type: 'alert:voice_notice'; familyId: number } & Partial<FamilyVoiceNoticeEvent>
   | { type: 'alert:sos'; familyId: number; event?: Partial<EmergencyEvent> }
   | { type: 'alert:sos:location'; familyId: number; event: EmergencyEvent }
   | { type: 'alert:sos:updated'; familyId: number; event: EmergencyEvent }
@@ -181,12 +183,51 @@ function buildAppointmentSpeech(
   appt: AppointmentReminderEvent,
   t: (k: string, vars?: Record<string, string | number>) => string
 ): string {
-  const key = appt.remindKind === 'UPCOMING' ? 'appt.dueUpcomingVoice' : 'appt.dueVoice';
-  let text = t(key, { doctor: appt.doctorName, time: appt.timeLabel });
+  const family = appt.familyName?.trim() || 'your family';
+  const place = appt.hospital?.trim() ? `, ${appt.hospital.trim()}` : '';
+  const key = appt.remindKind === 'UPCOMING' ? 'appt.dueUpcomingVoiceDynamic' : 'appt.dueVoiceDynamic';
+  let text = t(key, { family, doctor: appt.doctorName, place, time: appt.timeLabel });
   if (appt.reason?.trim()) {
     text += ` ${appt.reason.trim()}.`;
   }
   return text;
+}
+
+function buildVoiceNoticeSpeech(
+  evt: FamilyVoiceNoticeEvent,
+  t: (k: string, vars?: Record<string, string | number>) => string
+): string {
+  const actor = evt.actorName?.trim() || 'Family member';
+  if (evt.noticeKind === 'APPOINTMENT_CREATED') {
+    return t('notice.apptScheduledVoice', {
+      actor,
+      family: evt.familyName?.trim() || 'family',
+      doctor: evt.doctorName?.trim() || 'Doctor',
+      date: evt.dateStr?.trim() || '',
+      time: evt.timeLabel?.trim() || '',
+    });
+  }
+  if (evt.noticeKind === 'TASK_ASSIGNED') {
+    return t('notice.taskAssignedVoice', { actor, title: evt.taskTitle?.trim() || evt.title });
+  }
+  if (evt.noticeKind === 'TASK_DUE') {
+    return t('notice.taskDueVoice', { time: evt.timeLabel?.trim() || '', title: evt.taskTitle?.trim() || evt.title });
+  }
+  if (evt.noticeKind === 'EXPENSE_ADDED') {
+    return t('notice.expenseAddedVoice', {
+      actor,
+      amount: evt.amount != null ? String(evt.amount) : '',
+      category: evt.category?.trim() || 'care',
+    });
+  }
+  if (evt.noticeKind === 'DOCUMENT_ADDED') {
+    return t('notice.documentAddedVoice', {
+      actor,
+      title: evt.docTitle?.trim() || evt.title,
+      category: evt.category?.trim() || 'records',
+    });
+  }
+  return evt.spokenText || evt.title;
 }
 
 function buildHandledAlertSpeech(
@@ -268,6 +309,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
   const seenSosIdsRef = useRef<Set<number>>(new Set());
   const seenMedOccIdsRef = useRef<Set<number>>(new Set());
   const seenApptKeysRef = useRef<Set<string>>(new Set());
+  const seenCallIdsRef = useRef<Set<number>>(new Set());
+  const seenChatMsgIdsRef = useRef<Set<number>>(new Set());
   const persistedSeenListRef = useRef<string[]>(readInitialSeenAlertKeys());
   const persistedSeenSetRef = useRef<Set<string>>(new Set(readInitialSeenAlertKeys()));
   const medSpeechTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -624,21 +667,35 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const scheduleAlertVoice = useCallback(
-    (speechText: string) => {
+    (speechText: string, opts?: { repeat?: boolean; playBell?: boolean; fallbackText?: string }) => {
       if (isSosAlarmActive()) return;
-      void playSound('alert');
       clearMedSpeechTimers();
-      if (!ttsRef.current) return;
-      medSpeechTimerRef.current = setTimeout(() => {
-        if (ttsRef.current && !isSosAlarmActive()) {
-          speakReminder(speechText, langRef.current);
+      // Speak dynamic voice reminder directly without playing a conflicting bell sound
+      if (ttsRef.current) {
+        if (opts?.playBell) void playSound('message');
+        medSpeechTimerRef.current = setTimeout(() => {
+          if (ttsRef.current && !isSosAlarmActive()) {
+            speakReminder(
+              speechText,
+              langRef.current,
+              opts?.fallbackText ? { fallbackText: opts.fallbackText } : undefined
+            );
+          }
+        }, opts?.playBell ? 180 : 60);
+        if (opts?.repeat !== false) {
+          medRepeatTimerRef.current = setTimeout(() => {
+            if (ttsRef.current && !isSosAlarmActive()) {
+              speakReminder(
+                speechText,
+                langRef.current,
+                opts?.fallbackText ? { fallbackText: opts.fallbackText } : undefined
+              );
+            }
+          }, 13_000);
         }
-      }, 550);
-      medRepeatTimerRef.current = setTimeout(() => {
-        if (ttsRef.current && !isSosAlarmActive()) {
-          speakReminder(speechText, langRef.current);
-        }
-      }, 11_000);
+      } else {
+        void playSound('alert');
+      }
     },
     [clearMedSpeechTimers]
   );
@@ -725,7 +782,9 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
       if (!isSosAlarmActive()) {
         incomingApptIdRef.current = appt.appointmentId;
-        scheduleAlertVoice(buildAppointmentSpeech(appt, tRef.current));
+        const speech = buildAppointmentSpeech(appt, tRef.current);
+        const enFallback = `Appointment reminder for ${appt.familyName || 'your family'}. ${appt.timeLabel} with ${appt.doctorName}${appt.hospital ? ` at ${appt.hospital}` : ''}.${appt.reason ? ` ${appt.reason}` : ''}`;
+        scheduleAlertVoice(speech, { playBell: false, repeat: true, fallbackText: enFallback });
         setIncomingApptReminder(appt);
       }
 
@@ -738,6 +797,36 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       });
     },
     [markNativeDelivered, rememberAlertKey, scheduleAlertVoice, showBanner, showWebOSNotification]
+  );
+
+  const notifyFamilyVoiceNotice = useCallback(
+    (evt: FamilyVoiceNoticeEvent, deviceEventId?: number) => {
+      const dedupeKey = deviceEventId
+        ? `vnotice:${deviceEventId}`
+        : `vnotice:${evt.noticeKind}:${evt.familyId}:${evt.title}:${Math.floor(Date.now() / 4000)}`;
+      if (persistedSeenSetRef.current.has(dedupeKey)) return;
+      rememberAlertKey(dedupeKey);
+
+      const spoken = buildVoiceNoticeSpeech(evt, tRef.current);
+      if (Platform.OS === 'web' && (statusRef.current !== 'authed' || (typeof document !== 'undefined' && document.hidden))) {
+        showWebOSNotification(evt.title, evt.body, dedupeKey);
+      }
+      if (!isSosAlarmActive()) {
+        scheduleAlertVoice(spoken, {
+          playBell: false,
+          repeat: evt.noticeKind === 'TASK_DUE',
+          fallbackText: evt.spokenText || evt.title,
+        });
+      }
+      showBanner({
+        id: `vnotice-${Date.now()}`,
+        title: evt.title,
+        body: evt.body,
+        kind: 'message',
+        route: evt.route || '/(tabs)/home',
+      });
+    },
+    [rememberAlertKey, scheduleAlertVoice, showBanner, showWebOSNotification]
   );
 
   const dismissHandledAlert = useCallback(() => {
@@ -959,6 +1048,101 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
     }
   }, [status, notifyFamilySos]);
 
+  const notifyIncomingChatMessage = useCallback(
+    (famId: number, msg: ChatMessage | undefined) => {
+      if (!msg?.id) return;
+      const meId = userRef.current?.id ?? pairUserIdRef.current ?? 0;
+      const threadPeer = msg.recipientId ? (msg.senderId === meId ? msg.recipientId : msg.senderId) : 0;
+      const viewingSame =
+        statusRef.current === 'authed' &&
+        openTargetRef.current?.familyId === famId &&
+        openTargetRef.current?.peerId === threadPeer;
+
+      if (msg.senderId === meId || viewingSame) return;
+      if (seenChatMsgIdsRef.current.has(msg.id)) return;
+      seenChatMsgIdsRef.current.add(msg.id);
+
+      const bodyTxt = msg.body ?? '';
+      const isHandledReport = Boolean(
+        bodyTxt.startsWith('🩺 Alert Handled by') ||
+          bodyTxt.startsWith('🩺 Appointment Alert') ||
+          bodyTxt.startsWith('🕒 Upcoming Appointment') ||
+          bodyTxt.startsWith('📅 Appointment Scheduled') ||
+          bodyTxt.startsWith('💸 Care Expense Added') ||
+          bodyTxt.startsWith('📎 Medical Document Shared')
+      );
+      if (isHandledReport) return;
+
+      const isSosChat = Boolean(bodyTxt.includes('🚨 SOS:'));
+      const preview = describeMessagePreview(msg, tRef.current);
+      if (!isSosChat && !isSosAlarmActive()) {
+        void playSound('message');
+        if (ttsRef.current && preview) {
+          speakReminder(`${msg.senderName}: ${preview}`, langRef.current);
+        }
+      }
+      showBanner({
+        id: `msg-${msg.id}`,
+        title: tRef.current('chat.newMessageAlert', { name: msg.senderName }),
+        body: preview,
+        kind: isSosChat ? 'sos' : 'message',
+        route: statusRef.current === 'authed' ? `/chat/${threadPeer === 0 ? 'group' : String(threadPeer)}` : '/login',
+        avatarUrl: msg.senderAvatarUrl,
+        senderName: msg.senderName,
+      });
+      if (typeof document === 'undefined' || document.visibilityState !== 'visible') {
+        showWebOSNotification(
+          tRef.current('chat.newMessageAlert', { name: msg.senderName }),
+          preview,
+          `chat-${msg.id}`,
+        );
+      }
+    },
+    [showBanner, showWebOSNotification],
+  );
+
+  const notifyIncomingCall = useCallback(
+    (call: ChatCall | undefined) => {
+      if (!call?.id || call.status !== 'RINGING') return;
+      const meId = userRef.current?.id ?? pairUserIdRef.current ?? 0;
+      if (meId > 0 && call.callerId === meId) return;
+      if (seenCallIdsRef.current.has(call.id)) return;
+      seenCallIdsRef.current.add(call.id);
+      setIncomingCall(call);
+      void startCallRingtone();
+      if (ttsRef.current) {
+        speakReminder(`${call.callerName} is calling`, langRef.current);
+      }
+      if (typeof document === 'undefined' || document.visibilityState !== 'visible') {
+        const callKind = call.callType === 'VIDEO' ? 'Video Call' : 'Voice Call';
+        showWebOSNotification(
+          `Incoming ${callKind} · ${call.callerName}`,
+          `${call.callerName} is calling you on CareCircle`,
+          `call-${call.id}`,
+        );
+      }
+    },
+    [showWebOSNotification],
+  );
+
+  const handleCallStatusUpdate = useCallback(
+    (call: ChatCall | undefined) => {
+      if (!call?.id) return;
+      if (call.status !== 'RINGING') {
+        cancelNativeNotification(`call:${call.id}`);
+        setIncomingCall((curr) => {
+          if (curr && curr.id === call.id) {
+            stopCallRingtone();
+            return null;
+          }
+          return curr;
+        });
+      }
+      if (statusRef.current === 'authed') void refreshInbox();
+    },
+    [cancelNativeNotification, refreshInbox],
+  );
+
   const handleSharedAlertEnvelope = useCallback(
     (raw: Record<string, any>) => {
       const eventId = typeof raw.eventId === 'number' ? raw.eventId : undefined;
@@ -970,7 +1154,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (parsed.type === 'alert:sos') {
+      if (parsed.type === 'chat:message') {
+        notifyIncomingChatMessage(parsed.familyId, parsed.message);
+      } else if (parsed.type === 'call:invite') {
+        notifyIncomingCall(parsed.call);
+      } else if (parsed.type === 'call:status') {
+        handleCallStatusUpdate(parsed.call);
+      } else if (parsed.type === 'alert:sos') {
         notifyFamilySos(parsed.event, parsed.familyId, false, eventId);
       } else if (parsed.type === 'alert:sos:location') {
         notifyFamilySosLocation(parsed.event, parsed.familyId, eventId);
@@ -997,6 +1187,9 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
           closeApptReminderIfMatching(parsed.appointmentId);
         }
         void refreshUpcoming();
+      } else if (parsed.type === 'alert:voice_notice') {
+        notifyFamilyVoiceNotice(parsed as unknown as FamilyVoiceNoticeEvent, eventId);
+        if (statusRef.current === 'authed') void refreshInbox();
       } else if (parsed.type === 'alert:sos:updated') {
         const ev = parsed.event;
         if (ev.id) cancelNativeNotification(`sos:${ev.id}`);
@@ -1018,11 +1211,15 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       cancelNativeNotification,
       closeApptReminderIfMatching,
       closeMedReminderIfMatching,
+      handleCallStatusUpdate,
       notifyAlertHandled,
       notifyAppointmentDue,
       notifyFamilyMedicineDue,
       notifyFamilySos,
       notifyFamilySosLocation,
+      notifyFamilyVoiceNotice,
+      notifyIncomingCall,
+      notifyIncomingChatMessage,
       refreshInbox,
       refreshUpcoming,
       updateLastEventId,
@@ -1074,11 +1271,11 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         setInbox(null);
         setOnlineUserIds([]);
         setPresenceMap({});
-        setIncomingCall(null);
-        stopCallRingtone();
         if (!bgEnabled || !pairInfo?.token) {
           setConnected(false);
           setBanner(null);
+          setIncomingCall(null);
+          stopCallRingtone();
           setIncomingSos(null);
           setIncomingMedReminder(null);
           setIncomingApptReminder(null);
@@ -1241,33 +1438,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
           if (parsed.type === 'chat:message') {
             const msg = parsed.message;
-            const meId = userRef.current?.id;
-            const threadPeer = msg.recipientId ? (msg.senderId === meId ? msg.recipientId : msg.senderId) : 0;
-            const viewingSame =
-              openTargetRef.current?.familyId === parsed.familyId && openTargetRef.current?.peerId === threadPeer;
-
-            if (msg.senderId !== meId && !viewingSame) {
-              const isHandledReport = Boolean(msg.body?.startsWith('🩺 Alert Handled by'));
-              const isSosChat = Boolean(msg.body?.includes('🚨 SOS:'));
-              const preview = describeMessagePreview(msg, tRef.current);
-              if (!isHandledReport) {
-                if (!isSosChat && !isSosAlarmActive()) {
-                  void playSound('message');
-                  if (ttsRef.current && preview) {
-                    speakReminder(`${msg.senderName}: ${preview}`, langRef.current);
-                  }
-                }
-                showBanner({
-                  id: `msg-${msg.id}`,
-                  title: tRef.current('chat.newMessageAlert', { name: msg.senderName }),
-                  body: preview,
-                  kind: isSosChat ? 'sos' : 'message',
-                  route: `/chat/${threadPeer === 0 ? 'group' : String(threadPeer)}`,
-                  avatarUrl: msg.senderAvatarUrl,
-                  senderName: msg.senderName,
-                });
-              }
-            }
+            notifyIncomingChatMessage(parsed.familyId, msg);
             patchMember(msg.senderId, {
               fullName: msg.senderName,
               ...(msg.senderAvatarUrl !== undefined ? { avatarUrl: msg.senderAvatarUrl ?? null } : {}),
@@ -1343,29 +1514,9 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
             }
           }
 
-          if (parsed.type === 'call:invite') {
-            const call = parsed.call;
-            if (call.callerId !== userRef.current?.id && call.status === 'RINGING') {
-              setIncomingCall(call);
-              void startCallRingtone();
-              if (ttsRef.current) {
-                speakReminder(`${call.callerName} is calling`, langRef.current);
-              }
-            }
-          }
-
-          if (parsed.type === 'call:status') {
-            setIncomingCall((curr) => {
-              if (curr && curr.id === parsed.call.id && parsed.call.status !== 'RINGING') {
-                stopCallRingtone();
-                return null;
-              }
-              return curr;
-            });
-            void refreshInbox();
-          }
-
           if (
+            parsed.type === 'call:invite' ||
+            parsed.type === 'call:status' ||
             parsed.type === 'alert:sos' ||
             parsed.type === 'alert:sos:location' ||
             parsed.type === 'alert:medicine' ||
@@ -1373,6 +1524,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
             parsed.type === 'alert:handled' ||
             parsed.type === 'alert:appointment' ||
             parsed.type === 'alert:appointment:updated' ||
+            parsed.type === 'alert:voice_notice' ||
             parsed.type === 'alert:sos:updated' ||
             parsed.type === 'schedule:sync'
           ) {
@@ -1500,11 +1652,17 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
   const acceptCall = async () => {
     if (!incomingCall) return;
-    setCallBusy(true);
     stopCallRingtone();
+    cancelNativeNotification(`call:${incomingCall.id}`);
+    const id = incomingCall.id;
+    if (status !== 'authed') {
+      setIncomingCall(null);
+      router.push({ pathname: '/login', params: { callId: String(id) } });
+      return;
+    }
+    setCallBusy(true);
     try {
-      await api.post(`/calls/${incomingCall.id}/accept`, {});
-      const id = incomingCall.id;
+      await api.post(`/calls/${id}/accept`, {});
       setIncomingCall(null);
       router.push({ pathname: '/call/[id]', params: { id: String(id) } });
     } catch {
@@ -1516,10 +1674,16 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
   const declineCall = async () => {
     if (!incomingCall) return;
-    setCallBusy(true);
     stopCallRingtone();
+    cancelNativeNotification(`call:${incomingCall.id}`);
+    const id = incomingCall.id;
+    if (status !== 'authed') {
+      setIncomingCall(null);
+      return;
+    }
+    setCallBusy(true);
     try {
-      await api.post(`/calls/${incomingCall.id}/reject`, {});
+      await api.post(`/calls/${id}/reject`, {});
     } catch {
       // Ignore if caller already hung up
     } finally {
@@ -1672,8 +1836,12 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
               </T>
             </View>
             <T size="xs" color="rgba(255,255,255,0.72)" align="center" style={{ marginTop: 6 }}>
-              {incomingCall?.familyName ? `${incomingCall.familyName} · ` : ''}
-              {t('call.liveHint')}
+              {status !== 'authed'
+                ? t('call.loginPrompt', {
+                  name: incomingCall?.callerName ?? 'Family',
+                  type: incomingCall?.callType === 'VIDEO' ? 'Video' : 'Voice',
+                })
+                : `${incomingCall?.familyName ? `${incomingCall.familyName} · ` : ''}${t('call.liveHint')}`}
             </T>
           </View>
 
@@ -1698,13 +1866,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
                 onPress={acceptCall}
                 disabled={callBusy}
                 accessibilityRole="button"
-                accessibilityLabel={t('call.accept')}
+                accessibilityLabel={status === 'authed' ? t('call.accept') : t('call.openLoginBtn')}
                 style={({ pressed }) => [styles.incomingAcceptBtn, (pressed || callBusy) && { opacity: 0.78 }]}
               >
                 <Ionicons name={incomingCall?.callType === 'VIDEO' ? 'videocam' : 'call'} size={28} color="#FFFFFF" />
               </Pressable>
               <T size="xs" bold color="rgba(255,255,255,0.9)" style={{ marginTop: 8 }}>
-                {t('call.accept')}
+                {status === 'authed' ? t('call.accept') : t('call.openLoginBtn')}
               </T>
             </View>
           </View>

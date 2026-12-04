@@ -6,6 +6,7 @@ import { AppState, DeviceEventEmitter, Modal, NativeModules, Platform, Pressable
 import { Button, T } from '../components/ui';
 import { api, errorMessage, getAccessToken } from './api';
 import { useAuth } from './auth';
+import { useBackgroundReminders } from './backgroundReminders';
 import { ensureApiBaseReady, getApiBase } from './config';
 import { useFamily } from './family';
 import { useLang } from './lang';
@@ -58,6 +59,7 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
   const { status, user } = useAuth();
   const { familyId } = useFamily();
   const { lang } = useLang();
+  const { heartSafetyCompleted } = useBackgroundReminders();
   const { refreshInbox, subscribe } = useRealtime();
   const currentUserId = user?.id ?? 0;
 
@@ -88,7 +90,7 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
         if (val === '0' || val === 'false') setVolumeSosEnabledState(false);
         else if (val === '1' || val === 'true') setVolumeSosEnabledState(true);
       })
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   useEffect(() => {
@@ -97,14 +99,14 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
       .then((nextPerm) => {
         if (!cancelled) setLocationPermission(nextPerm);
       })
-      .catch(() => {});
+      .catch(() => { });
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         void getLocationPermissionStatus()
           .then((nextPerm) => {
             if (!cancelled) setLocationPermission(nextPerm);
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     });
     return () => {
@@ -275,7 +277,7 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
               longitude: live.longitude,
               ...(live.address ? { locationAddress: live.address } : {}),
             })
-            .catch(() => {});
+            .catch(() => { });
         },
         { timeIntervalMs: 5000, distanceIntervalMeters: 8 },
       ).then((stopFn) => {
@@ -308,11 +310,11 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
           message: customMessage?.trim() || 'I need help! (Emergency SOS)',
           ...(coords
             ? {
-                latitude: coords.latitude,
-                longitude: coords.longitude,
-                locationShared: true,
-                ...(coords.address ? { locationAddress: coords.address } : {}),
-              }
+              latitude: coords.latitude,
+              longitude: coords.longitude,
+              locationShared: true,
+              ...(coords.address ? { locationAddress: coords.address } : {}),
+            }
             : { locationShared: false }),
         });
         setLastSosSentAt(Date.now());
@@ -374,7 +376,7 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
                       longitude: fresh.longitude,
                       ...(fresh.address ? { locationAddress: fresh.address } : {}),
                     })
-                    .catch(() => {});
+                    .catch(() => { });
                 }
                 startSosLiveTracking(mine.id, fresh);
               }
@@ -423,7 +425,13 @@ export function PowerSosProvider({ children }: { children: React.ReactNode }) {
     <PowerSosContext.Provider value={value}>
       {children}
       <Modal
-        visible={locationPromptVisible && status === 'authed' && currentUserId > 0 && user?.role !== 'admin'}
+        visible={
+          locationPromptVisible &&
+          status === 'authed' &&
+          currentUserId > 0 &&
+          user?.role !== 'admin' &&
+          heartSafetyCompleted
+        }
         transparent
         animationType="fade"
         onRequestClose={() => void dismissLocationPrompt()}

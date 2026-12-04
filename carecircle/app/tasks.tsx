@@ -1,14 +1,16 @@
 import { useFocusEffect } from 'expo-router';
-import React, { useCallback, useState } from 'react';
-import { Modal, RefreshControl, ScrollView, View } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import { RefreshControl, ScrollView, Switch, View } from 'react-native';
 
+import { DateField, LiveScheduleCountdown, TimeField } from '../components/DateTimePickers';
 import { EmptyCard, FeatureHeader, SectionCard } from '../components/FeatureShell';
-import { Badge, Button, Card, ErrorView, Input, Loading, Screen, Select, T } from '../components/ui';
+import { Badge, Button, Card, ErrorView, Input, Loading, ModalSheet, Screen, Select, T } from '../components/ui';
 import { api, errorMessage } from '../lib/api';
 import { getCached, readCache, setCache } from '../lib/cache';
 import { useFamily } from '../lib/family';
-import { formatDateTime } from '../lib/format';
+import { formatDateTime, todayISO } from '../lib/format';
 import { useLang } from '../lib/lang';
+import { useRealtime } from '../lib/realtime';
 import { colors, spacing } from '../lib/theme';
 import type { CareTask, ListResponse, TaskPriority } from '../lib/types';
 
@@ -16,6 +18,7 @@ const NEXT: Record<string, string> = { TODO: 'IN_PROGRESS', IN_PROGRESS: 'COMPLE
 
 export default function TasksScreen() {
   const { familyId, members, loading: familyLoading } = useFamily();
+  const { subscribe } = useRealtime();
   const { t } = useLang();
   const cacheKey = familyId ? `tasks:${familyId}` : '';
   const initial = cacheKey ? getCached<CareTask[]>(cacheKey) : undefined;
@@ -30,7 +33,9 @@ export default function TasksScreen() {
   const [description, setDescription] = useState('');
   const [assignedTo, setAssignedTo] = useState('');
   const [priority, setPriority] = useState<TaskPriority>('MEDIUM');
-  const [dueAt, setDueAt] = useState('');
+  const [hasDue, setHasDue] = useState(true);
+  const [dueDate, setDueDate] = useState(todayISO());
+  const [dueTime, setDueTime] = useState('18:00');
 
   const load = useCallback(async (silent = false) => {
     if (!familyId) {
@@ -54,16 +59,46 @@ export default function TasksScreen() {
 
   useFocusEffect(useCallback(() => { void load(true); }, [load]));
 
+  useEffect(() => {
+    return subscribe((evt) => {
+      if (
+        evt.type === 'alert:voice_notice' &&
+        evt.familyId === familyId &&
+        (evt.noticeKind === 'TASK_ASSIGNED' || evt.noticeKind === 'TASK_DUE')
+      ) {
+        void load(true);
+      }
+    });
+  }, [subscribe, familyId, load]);
+
+  const openModal = () => {
+    setDueDate(todayISO());
+    setDueTime('18:00');
+    setHasDue(true);
+    setFormOpen(true);
+  };
+
   const save = async () => {
     if (!familyId || !title.trim()) return;
     setBusy(true);
     try {
+      const dueStr = hasDue && dueDate.trim() && dueTime.trim() ? `${dueDate.trim()} ${dueTime.trim()}` : undefined;
       await api.post(`/families/${familyId}/tasks`, {
-        title: title.trim(), description: description.trim() || undefined,
+        title: title.trim(),
+        description: description.trim() || undefined,
         assignedTo: assignedTo ? Number(assignedTo) : undefined,
-        priority, dueAt: dueAt ? dueAt.replace('T', ' ') : undefined,
+        priority,
+        dueAt: dueStr,
       });
-      setFormOpen(false); setTitle(''); setDescription(''); setAssignedTo(''); setDueAt(''); await load();
+      const assigneeName = assignedTo ? members.find((m) => String(m.userId) === assignedTo)?.fullName : null;
+      if (assigneeName) {
+        setToast(t('task.assignedVoiceSent', { name: assigneeName }));
+      }
+      setFormOpen(false);
+      setTitle('');
+      setDescription('');
+      setAssignedTo('');
+      await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }
   };
@@ -88,7 +123,15 @@ export default function TasksScreen() {
 
   return (
     <Screen scroll={false} padded={false}>
-      <FeatureHeader title={t('task.title')} subtitle="Share care responsibilities" icon="list" tone="orange" refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} action={{ label: t('task.add'), icon: 'add', onPress: () => setFormOpen(true) }} />
+      <FeatureHeader
+        title={t('task.title')}
+        subtitle="Share care responsibilities"
+        icon="list"
+        tone="orange"
+        refreshing={refreshing}
+        onRefresh={() => { setRefreshing(true); void load(true); }}
+        action={{ label: t('task.add'), icon: 'add', onPress: openModal }}
+      />
       <ScrollView contentContainerStyle={{ padding: spacing.lg, paddingBottom: spacing.xxl }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); void load(true); }} tintColor="#6D28D9" />}>
         {toast && <Card style={{ backgroundColor: colors.successLight, marginBottom: spacing.md }}><T color="#047857" bold>{toast}</T></Card>}
@@ -112,7 +155,12 @@ export default function TasksScreen() {
                         <Badge label={t(`task.priority.${task.priority}` as never)} tone={task.priority === 'URGENT' ? 'danger' : task.priority === 'HIGH' ? 'warning' : 'neutral'} />
                         {task.assignedToName && <Badge label={task.assignedToName} tone="primary" />}
                       </View>
-                      {task.dueAt && <T size="xs" color={colors.textMuted} style={{ marginTop: 6 }}>🕐 {formatDateTime(task.dueAt)}</T>}
+                      {task.dueAt && (
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+                          <T size="xs" color={colors.textMuted}>🕐 {formatDateTime(task.dueAt)}</T>
+                          <LiveScheduleCountdown dateTime={task.dueAt} />
+                        </View>
+                      )}
                     </View>
                   </View>
                 </Card>
@@ -123,20 +171,24 @@ export default function TasksScreen() {
         {items.length === 0 && <EmptyCard icon="list-outline" title={t('task.empty')} />}
       </ScrollView>
 
-      <Modal visible={formOpen} transparent animationType="fade" onRequestClose={() => setFormOpen(false)}>
-        <View style={{ flex: 1, backgroundColor: colors.overlay, justifyContent: 'center', padding: spacing.xl }}>
-          <Card style={{ marginBottom: 0 }}>
-            <T size="lg" bold style={{ marginBottom: spacing.md }}>{t('task.add')}</T>
-            <Input label={t('task.titleField')} value={title} onChangeText={setTitle} icon="create-outline" />
-            <Input label={t('common.description')} value={description} onChangeText={setDescription} multiline icon="list-outline" />
-            <Select label={t('task.assignedTo')} value={assignedTo} onChange={setAssignedTo} options={[{ value: '', label: t('task.unassigned') }, ...members.map((m) => ({ value: String(m.userId), label: m.fullName }))]} />
-            <Select label={t('common.priority')} value={priority} onChange={setPriority} options={(['LOW', 'MEDIUM', 'HIGH', 'URGENT'] as TaskPriority[]).map((p) => ({ value: p, label: t(`task.priority.${p}` as never) }))} />
-            <Input label={t('task.dueAt')} value={dueAt} onChangeText={setDueAt} placeholder="YYYY-MM-DDTHH:MM" icon="time-outline" />
-            <Button title={t('common.save')} onPress={save} loading={busy} full />
-            <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
-          </Card>
+      <ModalSheet visible={formOpen} onClose={() => setFormOpen(false)} title={t('task.add')}>
+        <Input label={t('task.titleField')} value={title} onChangeText={setTitle} icon="create-outline" />
+        <Input label={t('common.description')} value={description} onChangeText={setDescription} multiline icon="list-outline" />
+        <Select label={t('task.assignedTo')} value={assignedTo} onChange={setAssignedTo} options={[{ value: '', label: t('task.unassigned') }, ...members.map((m) => ({ value: String(m.userId), label: m.fullName }))]} />
+        <Select label={t('common.priority')} value={priority} onChange={setPriority} options={(['LOW', 'MEDIUM', 'HIGH', 'URGENT'] as TaskPriority[]).map((p) => ({ value: p, label: t(`task.priority.${p}` as never) }))} />
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: colors.primarySoft, borderRadius: 12, paddingHorizontal: spacing.md, paddingVertical: spacing.sm, marginBottom: spacing.md }}>
+          <T size="sm" bold color={colors.primaryDark} style={{ flex: 1 }}>{t('common.enableDue')}</T>
+          <Switch value={hasDue} onValueChange={setHasDue} trackColor={{ false: colors.borderStrong, true: colors.primary }} />
         </View>
-      </Modal>
+        {hasDue && (
+          <View>
+            <DateField label={t('common.date')} value={dueDate} onChange={setDueDate} />
+            <TimeField label={t('common.time')} value={dueTime} targetDate={dueDate} onChange={setDueTime} onTimerDateChange={setDueDate} />
+          </View>
+        )}
+        <Button title={t('common.save')} onPress={save} loading={busy} full />
+        <Button title={t('common.cancel')} variant="ghost" onPress={() => setFormOpen(false)} full style={{ marginTop: spacing.sm }} />
+      </ModalSheet>
     </Screen>
   );
 }

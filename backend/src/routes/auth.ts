@@ -17,6 +17,7 @@ import { requireAuth, type AuthedRequest } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import { broadcastToFamily } from '../realtime/hub.js';
 import { resolveUserEntitlement } from '../utils/billing.js';
+import { ensureCareModuleSchema } from '../utils/careModuleSchema.js';
 import { linkUserToMatchingDoctors } from '../utils/doctorLink.js';
 
 export const authRouter = Router();
@@ -59,15 +60,20 @@ interface UserRow {
   timezone: string;
   easy_mode?: number;
   tts_enabled?: number;
+  heart_condition_safe?: number;
+  heart_safety_answered?: number;
+  sound_volume?: number;
   full_name?: string | null;
   avatar_url?: string | null;
 }
 
 async function loadUserBy(by: 'email' | 'id', value: string | number): Promise<UserRow | undefined> {
+  await ensureCareModuleSchema();
   const column = by === 'id' ? 'u.id' : 'u.email';
   const [rows] = await pool.execute(
     `SELECT u.id, u.email, u.phone, u.password_hash, u.role, u.status, u.locale, u.timezone,
-            p.full_name, p.avatar_url, p.easy_mode, p.tts_enabled
+            p.full_name, p.avatar_url, p.easy_mode, p.tts_enabled,
+            p.heart_condition_safe, p.heart_safety_answered, p.sound_volume
      FROM users u LEFT JOIN user_profiles p ON p.user_id = u.id
      WHERE ${column} = ?`,
     [value]
@@ -102,6 +108,9 @@ function publicUser(u: UserRow) {
     timezone: u.timezone,
     easyMode: Boolean(u.easy_mode ?? 0),
     ttsEnabled: Boolean(u.tts_enabled ?? 1),
+    heartConditionSafe: Boolean(u.heart_condition_safe ?? 0),
+    heartSafetyAnswered: Boolean(u.heart_safety_answered ?? 0),
+    soundVolume: u.sound_volume === null || u.sound_volume === undefined ? (u.heart_condition_safe ? 0 : 100) : Math.max(0, Math.min(100, Number(u.sound_volume))),
   };
 }
 
@@ -332,6 +341,9 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
       locale: z.enum(['en', 'te']).optional(),
       easyMode: z.boolean().optional(),
       ttsEnabled: z.boolean().optional(),
+      heartConditionSafe: z.boolean().optional(),
+      heartSafetyAnswered: z.boolean().optional(),
+      soundVolume: z.number().int().min(0).max(100).optional(),
       timezone: z.string().max(64).optional(),
     });
     const body = schema.parse(req.body);
@@ -353,7 +365,29 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
     if (body.locale) await pool.execute('UPDATE users SET locale = ? WHERE id = ?', [body.locale, r.userId]);
     if (body.timezone) await pool.execute('UPDATE users SET timezone = ? WHERE id = ?', [body.timezone, r.userId]);
 
-    if (body.fullName !== undefined || body.easyMode !== undefined || body.ttsEnabled !== undefined) {
+    if (
+      body.fullName !== undefined ||
+      body.easyMode !== undefined ||
+      body.ttsEnabled !== undefined ||
+      body.heartConditionSafe !== undefined ||
+      body.heartSafetyAnswered !== undefined ||
+      body.soundVolume !== undefined
+    ) {
+      let nextVolume: number | null =
+        body.soundVolume === undefined ? null : Math.max(0, Math.min(100, Math.round(body.soundVolume)));
+      if (body.heartConditionSafe === true && nextVolume === null) {
+        nextVolume = 0;
+      } else if (body.heartConditionSafe === false && nextVolume === null && Number(current.sound_volume ?? 100) === 0) {
+        nextVolume = 100;
+      }
+      const nextAnswered: number | null =
+        body.heartSafetyAnswered !== undefined
+          ? body.heartSafetyAnswered
+            ? 1
+            : 0
+          : body.heartConditionSafe !== undefined
+            ? 1
+            : null;
       await pool.execute('INSERT IGNORE INTO user_profiles (user_id, full_name) VALUES (?, ?)', [
         r.userId,
         body.fullName ?? current.full_name ?? 'User',
@@ -362,12 +396,18 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
         `UPDATE user_profiles
          SET full_name = COALESCE(?, full_name),
              easy_mode = COALESCE(?, easy_mode),
-             tts_enabled = COALESCE(?, tts_enabled)
+             tts_enabled = COALESCE(?, tts_enabled),
+             heart_condition_safe = COALESCE(?, heart_condition_safe),
+             heart_safety_answered = COALESCE(?, heart_safety_answered),
+             sound_volume = COALESCE(?, sound_volume)
          WHERE user_id = ?`,
         [
           body.fullName ?? null,
           body.easyMode === undefined ? null : body.easyMode ? 1 : 0,
           body.ttsEnabled === undefined ? null : body.ttsEnabled ? 1 : 0,
+          body.heartConditionSafe === undefined ? null : body.heartConditionSafe ? 1 : 0,
+          nextAnswered,
+          nextVolume,
           r.userId,
         ]
       );

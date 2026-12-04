@@ -20,6 +20,7 @@ type ScheduleDraft = {
   recurrence: Recurrence;
   weekdays: number[];
   startDate: string;
+  endDate: string;
 };
 
 const FOOD_OPTIONS = [
@@ -49,7 +50,7 @@ export default function AddMedicineScreen() {
   const [endDate, setEndDate] = useState('');
   const [pickedPhoto, setPickedPhoto] = useState<PickedMedicineImage | null>(null);
   const [schedules, setSchedules] = useState<ScheduleDraft[]>([
-    { label: 'Morning', timeOfDay: '08:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7], startDate: todayISO() },
+    { label: 'Morning', timeOfDay: '08:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7], startDate: todayISO(), endDate: '' },
   ]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -59,11 +60,11 @@ export default function AddMedicineScreen() {
     void api
       .get<ListResponse<Doctor>>(`/families/${familyId}/doctors`)
       .then((res) => setSavedDoctors(res.items ?? []))
-      .catch(() => {});
+      .catch(() => { });
   }, [familyId]);
 
   const addSchedule = () => {
-    setSchedules((s) => [...s, { label: '', timeOfDay: '13:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7], startDate: todayISO() }]);
+    setSchedules((s) => [...s, { label: '', timeOfDay: '13:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7], startDate: startDate || todayISO(), endDate: endDate || '' }]);
   };
 
   const updateSchedule = (index: number, patch: Partial<ScheduleDraft>) => {
@@ -106,7 +107,8 @@ export default function AddMedicineScreen() {
           timeOfDay: s.timeOfDay,
           recurrence: s.recurrence,
           weekdays: s.recurrence === 'CUSTOM' ? s.weekdays : undefined,
-          startDate: s.startDate,
+          startDate: s.startDate || startDate,
+          endDate: s.endDate || endDate || undefined,
         });
       }
       router.back();
@@ -228,7 +230,13 @@ export default function AddMedicineScreen() {
           </View>
 
           <Input label={t('med.label')} value={s.label} onChangeText={(v) => updateSchedule(index, { label: v })} />
-          <TimeField label={t('common.time')} value={s.timeOfDay} onChange={(v) => updateSchedule(index, { timeOfDay: v })} />
+          <TimeField
+            label={t('common.time')}
+            value={s.timeOfDay}
+            targetDate={s.startDate}
+            onChange={(v) => updateSchedule(index, { timeOfDay: v })}
+            onTimerDateChange={(d) => updateSchedule(index, { startDate: d })}
+          />
           <Select
             label={t('med.recurrence')}
             value={s.recurrence}
@@ -255,7 +263,14 @@ export default function AddMedicineScreen() {
               })}
             </View>
           )}
-          <DateField label={t('med.startDate')} value={s.startDate} onChange={(v) => updateSchedule(index, { startDate: v })} />
+          <View style={styles.dateRow}>
+            <View style={{ flex: 1 }}>
+              <DateField label={t('med.startDate')} value={s.startDate} onChange={(v) => updateSchedule(index, { startDate: v })} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <DateField label={t('med.endDate')} value={s.endDate} optional placeholder="Optional" onChange={(v) => updateSchedule(index, { endDate: v })} />
+            </View>
+          </View>
         </Card>
       ))}
 

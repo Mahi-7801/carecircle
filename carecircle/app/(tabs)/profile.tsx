@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Pressable, RefreshControl, StyleSheet, Switch, View } from 'react-native';
 
 import { CareReportPdfModal } from '../../components/CareReportPdfModal';
+import { HeartSoundControls } from '../../components/HeartSafetyModal';
 import { ProfileAccountEditor } from '../../components/ProfileForm';
 import { ActionRow, ActionTile, Avatar, Badge, Banner, Button, Card, ConfirmDialog, ModalSheet, RefreshIconButton, Screen, SectionTitle, T } from '../../components/ui';
 import { errorMessage } from '../../lib/api';
@@ -34,10 +35,12 @@ export default function ProfileScreen() {
     lastSosError,
   } = usePowerSos();
   const { t, lang, setLang } = useLang();
-  const { ttsEnabled, setTtsEnabled } = useEasyMode();
+  const { ttsEnabled, setTtsEnabled, heartSafeMode, soundVolume } = useEasyMode();
   const {
     bgEnabled,
     setBgRemindersEnabled,
+    pairInfo,
+    saveHeartSafetySettings,
     webNotificationPermission,
     requestWebNotificationPermission,
   } = useBackgroundReminders();
@@ -57,7 +60,7 @@ export default function ProfileScreen() {
   const syncProfile = useCallback(async (withSpinner = false) => {
     if (withSpinner) setRefreshing(true);
     try {
-      await Promise.all([refreshUser().catch(() => {}), reload(true)]);
+      await Promise.all([refreshUser().catch(() => { }), reload(true)]);
     } finally {
       setRefreshing(false);
     }
@@ -352,6 +355,11 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.prefBody}>
             <T bold numberOfLines={2} style={styles.prefTitle}>{t('profile.bgReminders')}</T>
+            {Boolean(pairInfo?.phoneCode) && (
+              <T size="xs" semibold color={colors.primaryDark} style={{ marginTop: 2 }}>
+                {`${t('heart.phoneCodeLabel')}: ${pairInfo?.phoneCode}`}
+              </T>
+            )}
           </View>
           <View style={styles.prefControl}>
             <Switch
@@ -365,6 +373,25 @@ export default function ProfileScreen() {
             />
           </View>
         </Pressable>
+        <View style={styles.divider} />
+        <View style={{ padding: spacing.md }}>
+          <HeartSoundControls
+            heartSafeMode={heartSafeMode}
+            soundVolume={soundVolume}
+            onSave={async (next) => {
+              try {
+                await saveHeartSafetySettings(next);
+                setToast(
+                  next.soundVolume === 0
+                    ? t('heart.savedVibrate')
+                    : t('heart.savedSound', { pct: next.soundVolume }),
+                );
+              } catch (e) {
+                setErr(errorMessage(e));
+              }
+            }}
+          />
+        </View>
         {webNotificationPermission === 'default' && (
           <>
             <View style={styles.divider} />

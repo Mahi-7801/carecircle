@@ -19,7 +19,7 @@ import { ensureDoctorLinkSchema } from '../utils/doctorLink.js';
 import { isFamilyFeatureUnlocked, requireUserFeature } from '../utils/billing.js';
 import { unauthorized } from '../utils/errors.js';
 import { buildDailyReportPdf, type DailyReportPayload, type ReportSectionScope } from '../utils/pdfReport.js';
-import { formatAlertDeadline, toUtcIso, tzCalendarParts, utcDateTimeStr } from '../utils/time.js';
+import { formatAlertDeadline, toUtcIso, tzNowParts, utcDateTimeStr } from '../utils/time.js';
 import { ensureTodayCheckInsForFamily, getFamilyDayWindow, mapCheckIn } from './care.js';
 
 export const dashboardRouter = Router();
@@ -37,13 +37,13 @@ dashboardRouter.get('/families/:familyId/overview', requireFamilyOrLinkedDoctor,
     const dayWindow = await getFamilyDayWindow(fa.familyId);
     const dayStartUtc = utcDateTimeStr(dayWindow.startUtc);
     const dayEndUtc = utcDateTimeStr(dayWindow.endUtc);
-    const p = (n: number) => String(n).padStart(2, '0');
-    const localParts = tzCalendarParts(new Date(), dayWindow.familyTz);
-    const localTodayStr = `${localParts.year}-${p(localParts.month)}-${p(localParts.day)}`;
+    const localNow = tzNowParts(dayWindow.familyTz);
+    const localTodayStr = localNow.dateStr;
     const todayDate =
       typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
         ? req.query.date
         : null;
+    const targetDayStr = todayDate ?? localTodayStr;
 
     const [
       [familyRows],
@@ -86,8 +86,11 @@ dashboardRouter.get('/families/:familyId/overview', requireFamilyOrLinkedDoctor,
              LEFT JOIN user_profiles ap ON ap.user_id = aa.member_id
              LEFT JOIN call_updates cu ON cu.id = (SELECT MAX(id) FROM call_updates WHERE alert_id = a.id)
              WHERE a.family_id = ? AND a.status IN ('PENDING','ACCEPTED','CALL_PENDING','FOLLOW_UP_REQUIRED','ESCALATED','MEDICINE_CONFIRMED','UNCONFIRMED')
+               AND DATE(a.scheduled_at) <= ?
+               AND (a.status != 'PENDING' OR a.scheduled_at <= ?)
+               AND (a.status != 'MEDICINE_CONFIRMED' OR DATE(a.scheduled_at) = ?)
              ORDER BY a.scheduled_at`,
-          [fa.familyId]
+          [fa.familyId, targetDayStr, localNow.dateTimeStr, targetDayStr]
         ),
       isDoctor
         ? Promise.resolve([[]])
@@ -266,7 +269,7 @@ export async function fetchDailyReportRangeData(
     [shifts],
     [health],
   ] = await Promise.all([
-    pool.execute('SELECT name FROM families WHERE id = ?', [fid]),
+    pool.execute('SELECT name, timezone FROM families WHERE id = ?', [fid]),
     pool.execute(
       `SELECT o.id, o.medicine_id, o.scheduled_at, o.status, m.name, m.dosage, m.image_url,
               p.full_name AS confirmed_by_name
@@ -324,8 +327,16 @@ export async function fetchDailyReportRangeData(
     ),
   ]);
 
+  const familyRow = (familyRows as Record<string, any>[])[0];
+  const familyName = String(familyRow?.name ?? 'CareCircle Family');
+  const familyTz = (familyRow?.timezone as string | null) ?? 'Asia/Kolkata';
+  const nowLocal = tzNowParts(familyTz);
+  const nowUtcMs = Date.now();
+
   const missing: Array<{ kind: string; label: string; detail: string; date?: string }> = [];
   for (const m of meds as Record<string, any>[]) {
+    const schedStr = String(m.scheduled_at ?? '').slice(0, 19);
+    if (m.status === 'SCHEDULED' && schedStr > nowLocal.dateTimeStr) continue;
     if (['SCHEDULED', 'NOTIFIED', 'MISSED', 'CANCELLED'].includes(String(m.status))) {
       missing.push({
         kind: 'MEDICINE',
@@ -336,6 +347,8 @@ export async function fetchDailyReportRangeData(
     }
   }
   for (const a of alerts as Record<string, any>[]) {
+    const schedStr = String(a.scheduled_at ?? '').slice(0, 19);
+    if (a.status === 'PENDING' && schedStr > nowLocal.dateTimeStr) continue;
     if (!['MEDICINE_CONFIRMED', 'RESOLVED', 'CANCELLED'].includes(String(a.status))) {
       missing.push({
         kind: 'ALERT',
@@ -346,6 +359,9 @@ export async function fetchDailyReportRangeData(
     }
   }
   for (const c of checkins as Record<string, any>[]) {
+    const expIso = toUtcIso(c.expected_at);
+    const expMs = expIso ? new Date(expIso).getTime() : 0;
+    if (c.status === 'EXPECTED' && expMs > nowUtcMs) continue;
     if (c.status !== 'SUBMITTED') {
       const pLabel = c.period === 'NIGHT' ? 'evening / night' : String(c.period).toLowerCase();
       missing.push({
@@ -357,6 +373,7 @@ export async function fetchDailyReportRangeData(
     }
   }
   for (const t of tasks as Record<string, any>[]) {
+    if (t.due_at && String(t.due_at).slice(0, 10) > nowLocal.dateStr) continue;
     if (t.status === 'TODO' || t.status === 'IN_PROGRESS') {
       missing.push({
         kind: 'TASK',
@@ -367,6 +384,8 @@ export async function fetchDailyReportRangeData(
     }
   }
   for (const a of appts as Record<string, any>[]) {
+    const apptStr = String(a.appointment_at ?? '').slice(0, 19);
+    if (a.status === 'SCHEDULED' && apptStr > nowLocal.dateTimeStr) continue;
     if (a.status === 'SCHEDULED' || a.status === 'MISSED') {
       missing.push({
         kind: 'APPOINTMENT',
@@ -376,8 +395,6 @@ export async function fetchDailyReportRangeData(
       });
     }
   }
-
-  const familyName = String((familyRows as Record<string, any>[])[0]?.name ?? 'CareCircle Family');
   return {
     familyName,
     report: {
@@ -558,9 +575,13 @@ deviceReminderPublicRouter.get('/devices/reminders/status', async (req, res, nex
     if (!dev) throw unauthorized('Invalid or disabled device reminder token');
     res.json({
       ok: true,
+      userId: dev.userId,
+      phoneCode: dev.phoneCode,
       familyId: dev.familyId,
       familyName: dev.familyName,
       userName: dev.userName,
+      heartSafeMode: dev.heartConditionSafe,
+      soundVolume: dev.soundVolume,
       lastEventId: dev.lastEventId,
       serverTimeMs: Date.now(),
     });
@@ -580,15 +601,25 @@ deviceReminderPublicRouter.get('/devices/reminders/poll', async (req, res, next)
     const events = unlocked
       ? result.events
       : result.events.filter(
-          (ev) => ev?.type === 'alert:sos' || ev?.type === 'alert:sos:location' || ev?.type === 'alert:sos:updated'
-        );
+        (ev) =>
+          ev?.type === 'alert:sos' ||
+          ev?.type === 'alert:sos:location' ||
+          ev?.type === 'alert:sos:updated' ||
+          ev?.type === 'call:invite' ||
+          ev?.type === 'call:status' ||
+          ev?.type === 'chat:message'
+      );
     res.json({
       ok: true,
       locked: !unlocked,
       serverTimeMs: Date.now(),
+      userId: dev.userId,
+      phoneCode: dev.phoneCode,
       familyId: dev.familyId,
       familyName: dev.familyName,
       userName: dev.userName,
+      heartSafeMode: dev.heartConditionSafe,
+      soundVolume: dev.soundVolume,
       latestEventId: result.latestEventId,
       events,
     });
