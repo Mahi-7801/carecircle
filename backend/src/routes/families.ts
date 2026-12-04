@@ -220,16 +220,24 @@ familiesRouter.post('/:familyId/invites', requireFamily, async (req, res, next) 
   }
 });
 
+function extractInviteToken(raw: string): string {
+  const value = raw.trim();
+  const inviteMatch = value.match(/(?:^|\/)invite\/([^/?#\s]+)/i);
+  if (inviteMatch?.[1]) return inviteMatch[1].trim();
+  return value;
+}
+
 /** Join family by invite token — enforces 10-member cap transactionally. */
 familiesRouter.post('/invites/join', async (req, res, next) => {
   try {
     const body = z.object({ token: z.string().min(10) }).parse(req.body);
+    const token = extractInviteToken(body.token);
     const r = req as unknown as AuthedRequest;
 
     const result = await withTransaction(async (conn) => {
       const [rows] = await conn.execute(
         `SELECT * FROM family_invites WHERE token = ? FOR UPDATE`,
-        [body.token]
+        [token]
       );
       const invite = (rows as Record<string, any>[])[0];
       if (!invite) throw notFound('Invite not found');

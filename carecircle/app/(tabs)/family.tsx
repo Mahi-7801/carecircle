@@ -2,9 +2,8 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router, useFocusEffect } from 'expo-router';
-import * as Sharing from 'expo-sharing';
 import React, { useCallback, useState } from 'react';
-import { Pressable, RefreshControl, StyleSheet, View } from 'react-native';
+import { Pressable, RefreshControl, Share, StyleSheet, View } from 'react-native';
 
 import {
   ActionRow,
@@ -34,6 +33,16 @@ import { formatDateTime } from '../../lib/format';
 import { useLang } from '../../lib/lang';
 import { colors, radius, shadowPrimary, spacing } from '../../lib/theme';
 import type { FamilyMember, Invite, MemberRole } from '../../lib/types';
+
+function extractInviteToken(raw: string): string {
+  const value = raw.trim();
+  if (!value) return '';
+  // Accept deep links like carecircle://invite/<token> and generic .../invite/<token>
+  const inviteMatch = value.match(/(?:^|\/)invite\/([^/?#\s]+)/i);
+  if (inviteMatch?.[1]) return inviteMatch[1].trim();
+  // Accept plain tokens pasted with surrounding text/whitespace
+  return value;
+}
 
 export default function FamilyScreen() {
   const { family, familyId, families, members, loading: famLoading, error: famError, reload, selectFamily, createFamily } = useFamily();
@@ -96,12 +105,14 @@ export default function FamilyScreen() {
   };
 
   const doJoin = async () => {
-    if (!token.trim()) return;
+    const inviteToken = extractInviteToken(token);
+    if (!inviteToken) return;
     setBusy(true);
     setErr(null);
     try {
-      await api.post('/invites/join', { token: token.trim() });
+      const joined = await api.post<{ id: number }>('/families/invites/join', { token: inviteToken });
       await reload();
+      if (joined?.id) await selectFamily(joined.id);
       setJoinOpen(false);
       setToken('');
       setToast(t('family.joined'));
@@ -152,16 +163,19 @@ export default function FamilyScreen() {
 
   const copyToken = async () => {
     if (!invite) return;
-    await Clipboard.setStringAsync(invite.token);
+    const value = invite.url ?? invite.token;
+    await Clipboard.setStringAsync(value);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   const shareInvite = async () => {
     if (!invite) return;
-    if (await Sharing.isAvailableAsync()) {
-      await Sharing.shareAsync(invite.url ?? invite.token);
-    } else {
+    const link = invite.url ?? `carecircle://invite/${invite.token}`;
+    const message = `Join my CareCircle family. Use this invite link: ${link}\n\nInvite token: ${invite.token}`;
+    try {
+      await Share.share({ message, title: t('family.inviteTitle') });
+    } catch {
       await copyToken();
     }
   };
