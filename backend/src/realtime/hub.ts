@@ -51,6 +51,18 @@ export function invalidateFamilyMemberCache(familyId: number): void {
   familyMemberCache.delete(familyId);
 }
 
+export function getRealtimeStats(): {
+  activeUsers: number;
+  deviceSockets: number;
+  totalSockets: number;
+} {
+  return {
+    activeUsers: clientsByUser.size,
+    deviceSockets: deviceClients.size,
+    totalSockets: wss?.clients.size ?? clientsByUser.size + deviceClients.size,
+  };
+}
+
 async function getUserFamilyIds(userId: number): Promise<number[]> {
   await ensureDoctorLinkSchema().catch(() => {});
   const [rows] = await pool.execute(

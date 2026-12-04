@@ -1,3 +1,4 @@
+import type mysql from 'mysql2/promise';
 import { pool } from '../config/db.js';
 import { env } from '../config/env.js';
 import { broadcastToFamily, broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
@@ -30,7 +31,14 @@ const ESCALATION_INTERVAL_MS = 60_000;
 const CHECKIN_INTERVAL_MS = 60_000;
 const HORIZON_HOURS = 24; // generate occurrences up to 24h ahead
 
+const LEADER_LOCK_NAME = 'carecircle_workers_leader_v1';
+const LEADER_HEARTBEAT_MS = 30_000;
+
 let timers: NodeJS.Timeout[] = [];
+let leaderTimer: NodeJS.Timeout | null = null;
+let leaderConn: mysql.PoolConnection | null = null;
+let leaderBusy = false;
+let workersStarted = false;
 let medDueBusy = false;
 let apptDueBusy = false;
 let taskDueBusy = false;
@@ -76,8 +84,15 @@ async function runOutboxGuard(): Promise<void> {
   }
 }
 
-export function startWorkers(): void {
-  stopWorkers();
+function clearWorkerLoops(): void {
+  timers.forEach(clearInterval);
+  timers = [];
+  workersStarted = false;
+}
+
+function startWorkerLoops(): void {
+  if (workersStarted) return;
+  workersStarted = true;
   timers.push(setInterval(safeRun(occurrenceGenerator), GENERATOR_INTERVAL_MS));
   timers.push(setInterval(safeRun(runDueMedicineGuard), DUE_REMINDER_INTERVAL_MS));
   timers.push(setInterval(safeRun(runDueAppointmentGuard), DUE_REMINDER_INTERVAL_MS));
@@ -92,13 +107,90 @@ export function startWorkers(): void {
   setTimeout(safeRun(runDueAppointmentGuard), 2_500).unref?.();
   setTimeout(safeRun(runDueTaskGuard), 3_000).unref?.();
   console.log(
-    '[workers] started: occurrenceGenerator, dueMedicineReminderWorker (2s), dueAppointmentReminderWorker (2s), dueTaskReminderWorker (15s), outboxSender, escalator, checkInMonitor'
+    '[workers] leader acquired -> started: occurrenceGenerator, dueMedicineReminderWorker (2s), dueAppointmentReminderWorker (2s), dueTaskReminderWorker (15s), outboxSender, escalator, checkInMonitor'
   );
 }
 
+async function ensureWorkerLeader(): Promise<void> {
+  if (leaderBusy) return;
+  leaderBusy = true;
+  try {
+    if (leaderConn) {
+      try {
+        await leaderConn.ping();
+        if (!workersStarted) startWorkerLoops();
+        return;
+      } catch {
+        try {
+          leaderConn.release();
+        } catch {
+          /* ignore */
+        }
+        leaderConn = null;
+        clearWorkerLoops();
+      }
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      const [rows] = await conn.query('SELECT GET_LOCK(?, 0) AS got', [LEADER_LOCK_NAME]);
+      const got = Number((rows as Array<{ got?: number | null }>)[0]?.got ?? 0) === 1;
+      if (got) {
+        leaderConn = conn;
+        conn.on('error', () => {
+          if (leaderConn === conn) {
+            leaderConn = null;
+            clearWorkerLoops();
+          }
+        });
+        startWorkerLoops();
+      } else {
+        conn.release();
+        clearWorkerLoops();
+      }
+    } catch {
+      try {
+        conn.release();
+      } catch {
+        /* ignore */
+      }
+    }
+  } finally {
+    leaderBusy = false;
+  }
+}
+
+export function startWorkers(): void {
+  stopWorkers();
+  if (process.env.ENABLE_WORKERS === 'false') {
+    console.log('[workers] skipped (ENABLE_WORKERS=false)');
+    return;
+  }
+  leaderTimer = setInterval(safeRun(ensureWorkerLeader), LEADER_HEARTBEAT_MS);
+  leaderTimer.unref?.();
+  void safeRun(ensureWorkerLeader)();
+}
+
 export function stopWorkers(): void {
-  timers.forEach(clearInterval);
-  timers = [];
+  if (leaderTimer) {
+    clearInterval(leaderTimer);
+    leaderTimer = null;
+  }
+  clearWorkerLoops();
+  if (leaderConn) {
+    const conn = leaderConn;
+    leaderConn = null;
+    void conn
+      .query('SELECT RELEASE_LOCK(?)', [LEADER_LOCK_NAME])
+      .catch(() => {})
+      .finally(() => {
+        try {
+          conn.release();
+        } catch {
+          /* ignore */
+        }
+      });
+  }
 }
 
 /** Trigger immediate occurrence & alert generation (safe to fire-and-forget on schedule edits). */

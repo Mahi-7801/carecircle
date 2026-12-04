@@ -149,6 +149,7 @@ async function deviceHttp<T>(
 export type PollEventsResponse = {
   ok: boolean;
   serverTimeMs: number;
+  pollIntervalMs?: number;
   userId?: number | null;
   phoneCode?: string | null;
   familyId: number | null;

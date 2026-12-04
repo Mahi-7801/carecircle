@@ -16,6 +16,7 @@ import { dashboardRouter, deviceReminderPublicRouter, devicesRouter } from './ro
 import { callFollowupRouter } from './routes/callFollowup.js';
 import { chatPublicRouter, chatRouter } from './routes/chat.js';
 import { pingDb } from './config/db.js';
+import { getRealtimeStats } from './realtime/hub.js';
 
 export function createApp(): express.Express {
   const app = express();
@@ -85,7 +86,7 @@ export function createApp(): express.Express {
 
   // health: liveness vs readiness distinction
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', uptime: Math.round(process.uptime()) });
+    res.json({ status: 'ok', uptime: Math.round(process.uptime()), realtime: getRealtimeStats() });
   });
   app.get('/ready', async (_req, res) => {
     try {

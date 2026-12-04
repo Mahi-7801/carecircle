@@ -127,6 +127,23 @@ export async function ensureDeviceReminderSchema(): Promise<void> {
           /* ignore concurrent alteration */
         }
       }
+      for (const [tbl, idxName, idxSql] of [
+        ['device_reminder_events', 'idx_dre_poll', 'CREATE INDEX idx_dre_poll ON device_reminder_events (family_id, created_at, id)'],
+        ['device_reminder_tokens', 'idx_drt_user_enabled', 'CREATE INDEX idx_drt_user_enabled ON device_reminder_tokens (user_id, enabled)'],
+      ] as const) {
+        try {
+          const [idxs] = await pool.execute(
+            `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.STATISTICS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?`,
+            [tbl, idxName]
+          );
+          if (Number((idxs as Array<{ c: number }>)[0]?.c ?? 0) === 0) {
+            await pool.execute(idxSql);
+          }
+        } catch {
+          /* ignore concurrent index creation */
+        }
+      }
     })().catch((err) => {
       schemaPromise = null;
       throw err;

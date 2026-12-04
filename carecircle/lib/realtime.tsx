@@ -1289,20 +1289,48 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         return () => clearTimeout(resetAuthedOnly);
       }
 
-      // Logged-out paired-device WebSocket + polling loop ("without login background/foreground alerts")
+      // Logged-out paired-device WebSocket + adaptive polling loop ("without login background/foreground alerts")
       let closedByEffect = false;
       let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
       let pingTimer: ReturnType<typeof setInterval> | null = null;
       let backoffMs = 2000;
+      let recommendedPollMs = 5000;
+      let pollFailStreak = 0;
       const deviceToken = pairInfo.token;
+
+      const scheduleNextPoll = () => {
+        if (closedByEffect) return;
+        if (pollTimer) clearTimeout(pollTimer);
+        const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+        const baseDelay = wsOpen
+          ? Math.max(25_000, recommendedPollMs * 2)
+          : pollFailStreak > 0
+            ? Math.min(30_000, recommendedPollMs * Math.pow(2, Math.min(pollFailStreak, 3)))
+            : recommendedPollMs;
+        const jitter = Math.floor(Math.random() * 1200);
+        pollTimer = setTimeout(() => {
+          void runPoll();
+        }, baseDelay + jitter);
+      };
 
       const runPoll = async () => {
         if (closedByEffect) return;
         const res = await pollDeviceNow();
-        if (!res || closedByEffect) return;
+        if (closedByEffect) return;
+        if (!res) {
+          pollFailStreak = Math.min(4, pollFailStreak + 1);
+          scheduleNextPoll();
+          return;
+        }
+        pollFailStreak = 0;
+        if (typeof res.pollIntervalMs === 'number' && res.pollIntervalMs >= 3000) {
+          recommendedPollMs = Math.min(25_000, Math.round(res.pollIntervalMs));
+        }
         for (const ev of res.events) {
           handleSharedAlertEnvelope(ev);
         }
+        scheduleNextPoll();
       };
 
       const connectDeviceWs = () => {
@@ -1346,8 +1374,10 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
             if (wsRef.current === ws) wsRef.current = null;
             setConnected(false);
             if (!closedByEffect) {
-              reconnectTimer = setTimeout(connectDeviceWs, backoffMs);
-              backoffMs = Math.min(10_000, backoffMs + 2000);
+              const jitter = Math.floor(Math.random() * 1000);
+              reconnectTimer = setTimeout(connectDeviceWs, backoffMs + jitter);
+              backoffMs = Math.min(15_000, backoffMs + 2500);
+              scheduleNextPoll();
             }
           };
 
@@ -1365,19 +1395,15 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         void refreshUpcoming();
       }, 150);
 
-      const devicePollTimer = setInterval(() => {
-        void runPoll();
-      }, 5_000);
-
       const upcomingSyncTimer = setInterval(() => {
         void refreshUpcoming();
-      }, 60_000);
+      }, 90_000);
 
       return () => {
         closedByEffect = true;
         clearTimeout(resetAuthedOnly);
         clearTimeout(kick);
-        clearInterval(devicePollTimer);
+        if (pollTimer) clearTimeout(pollTimer);
         clearInterval(upcomingSyncTimer);
         if (pingTimer) clearInterval(pingTimer);
         if (reconnectTimer) clearTimeout(reconnectTimer);

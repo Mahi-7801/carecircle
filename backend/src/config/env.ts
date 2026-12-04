@@ -45,7 +45,7 @@ export const env = {
     user: process.env.DB_USER ?? parsedDb.user ?? process.env.MYSQLUSER ?? 'root',
     password: process.env.DB_PASSWORD ?? process.env.MYSQLPASSWORD ?? parsedDb.password ?? '',
     name: process.env.DB_NAME ?? parsedDb.name ?? process.env.MYSQLDATABASE ?? 'carecircle',
-    connectionLimit: Number(process.env.DB_CONNECTION_LIMIT ?? 50),
+    connectionLimit: Math.max(20, Math.min(500, Number(process.env.DB_CONNECTION_LIMIT ?? 120))),
     ssl: process.env.DB_SSL === 'true' || Boolean(parsedDb.ssl),
   },
   jwt: {

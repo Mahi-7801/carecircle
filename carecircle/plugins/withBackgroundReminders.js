@@ -413,6 +413,7 @@ object ReminderNotifier {
         }
       }
     }
+    return true
   }
 
   private fun speakNow(engine: TextToSpeech, text: String, lang: String, volumeScale: Float = 1.0f) {
@@ -577,11 +578,14 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ThreadLocalRandom
 
 class BackgroundReminderService : Service() {
   companion object {
     private const val SERVICE_NOTIF_ID = 9042
-    private const val POLL_INTERVAL_MS = 3_000L
+    private const val DEFAULT_POLL_INTERVAL_MS = 4_000L
+    private const val MIN_POLL_INTERVAL_MS = 3_000L
+    private const val MAX_BACKOFF_INTERVAL_MS = 30_000L
     private const val UPCOMING_SYNC_INTERVAL_MS = 90_000L
 
     @Volatile
@@ -614,6 +618,10 @@ class BackgroundReminderService : Service() {
   private var active = false
   private var workerThread: Thread? = null
   private var lastUpcomingSyncMs = 0L
+  @Volatile
+  private var nextPollDelayMs = DEFAULT_POLL_INTERVAL_MS
+  @Volatile
+  private var failureStreak = 0
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -638,14 +646,23 @@ class BackgroundReminderService : Service() {
         while (active && ReminderStorage.isEnabled(this)) {
           val now = System.currentTimeMillis()
           try {
-            pollDueEvents()
+            val ok = pollDueEvents()
+            if (!ok) {
+              failureStreak = (failureStreak + 1).coerceAtMost(4)
+              val backoff = (DEFAULT_POLL_INTERVAL_MS shl failureStreak.coerceAtMost(3)).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
+              val jitter = ThreadLocalRandom.current().nextLong(200L, 1_500L)
+              nextPollDelayMs = (backoff + jitter).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
+            }
             if (now - lastUpcomingSyncMs >= UPCOMING_SYNC_INTERVAL_MS) {
               lastUpcomingSyncMs = now
               refreshUpcomingSchedules()
             }
-          } catch (_: Throwable) {}
+          } catch (_: Throwable) {
+            failureStreak = (failureStreak + 1).coerceAtMost(4)
+            nextPollDelayMs = (DEFAULT_POLL_INTERVAL_MS shl failureStreak.coerceAtMost(3)).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
+          }
           try {
-            Thread.sleep(POLL_INTERVAL_MS)
+            Thread.sleep(nextPollDelayMs)
           } catch (_: InterruptedException) {
             break
           }
@@ -728,12 +745,15 @@ class BackgroundReminderService : Service() {
     }
   }
 
-  private fun pollDueEvents() {
+  private fun pollDueEvents(): Boolean {
     val afterId = ReminderStorage.getLastEventId(this)
-    val (_, raw) = fetchJson("/devices/reminders/poll?afterId=$afterId")
-    if (raw.isNullOrBlank()) return
+    val (code, raw) = fetchJson("/devices/reminders/poll?afterId=$afterId")
+    if (code !in 200..299 || raw.isNullOrBlank()) return false
 
+    failureStreak = 0
     val json = JSONObject(raw)
+    val serverPollMs = json.optLong("pollIntervalMs", DEFAULT_POLL_INTERVAL_MS).coerceIn(MIN_POLL_INTERVAL_MS, 20_000L)
+    nextPollDelayMs = serverPollMs
     val latestId = json.optLong("latestEventId", afterId)
     if (latestId > afterId) ReminderStorage.setLastEventId(this, latestId)
     if (json.has("soundVolume") || json.has("heartSafeMode")) {
@@ -742,7 +762,7 @@ class BackgroundReminderService : Service() {
       ReminderStorage.saveSoundSettings(this, hSafe, sVol)
     }
 
-    val events = json.optJSONArray("events") ?: return
+    val events = json.optJSONArray("events") ?: return true
     for (i in 0 until events.length()) {
       val ev = events.optJSONObject(i) ?: continue
       val type = ev.optString("type", "")
@@ -942,6 +962,7 @@ class BackgroundReminderService : Service() {
         }
       }
     }
+    return true
   }
 
   private fun buildSosLocationSpeech(

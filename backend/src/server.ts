@@ -17,8 +17,9 @@ async function main(): Promise<void> {
     try {
       const conn = await pool.getConnection();
       await conn.ping();
+      await conn.query('SET GLOBAL max_connections = GREATEST(@@GLOBAL.max_connections, 400)').catch(() => {});
       conn.release();
-      console.log(`[db] connected to ${env.db.host}:${env.db.port}/${env.db.name}`);
+      console.log(`[db] connected to ${env.db.host}:${env.db.port}/${env.db.name} (pool=${env.db.connectionLimit})`);
       break;
     } catch (err) {
       if (attempt === 10) throw err;
@@ -65,6 +66,9 @@ async function main(): Promise<void> {
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[server] unhandledRejection:', (reason as Error)?.message ?? reason);
+  });
 }
 
 main().catch((err) => {

@@ -5,6 +5,7 @@ import { env } from '../config/env.js';
 import { requireAuth, type AuthedRequest } from '../middleware/auth.js';
 import { requireFamily, requireFamilyOrLinkedDoctor, type FamilyAccess } from '../middleware/family.js';
 import { rateLimit } from '../middleware/rateLimit.js';
+import { getRealtimeStats } from '../realtime/hub.js';
 import {
   ackDeviceReminderEvent,
   findActiveDeviceByToken,
@@ -563,7 +564,34 @@ devicesRouter.delete('/devices/reminder-pair', async (req, res, next) => {
 // Strictly read-only/ack-scoped via high-entropy hashed X-Device-Token; zero write/chat/CRUD access.
 
 export const deviceReminderPublicRouter = Router();
-deviceReminderPublicRouter.use(rateLimit({ windowMs: 60_000, max: 240, keyPrefix: 'devrem' }));
+
+let activeDevicePolls = 0;
+
+function getRecommendedPollIntervalMs(): number {
+  const envOverride = Number(process.env.POLL_INTERVAL_MS ?? 0);
+  if (Number.isFinite(envOverride) && envOverride >= 3_000) {
+    return Math.min(30_000, Math.round(envOverride));
+  }
+  const { totalSockets } = getRealtimeStats();
+  if (activeDevicePolls > 120 || totalSockets > 5_000) return 15_000;
+  if (activeDevicePolls > 60 || totalSockets > 2_000) return 10_000;
+  if (activeDevicePolls > 25 || totalSockets > 500) return 7_000;
+  return 4_000;
+}
+
+// Per-device token limit avoids shared CGNAT / home Wi-Fi collisions while stopping abusive loops
+deviceReminderPublicRouter.use(
+  rateLimit({
+    windowMs: 60_000,
+    max: 90,
+    keyPrefix: 'devrem_tok',
+    keyFn: (req) => {
+      const tok = String(req.header('x-device-token') ?? '').trim();
+      return tok.length >= 16 ? tok.slice(-24) : (req.ip ?? 'unknown');
+    },
+  })
+);
+deviceReminderPublicRouter.use(rateLimit({ windowMs: 60_000, max: 6_000, keyPrefix: 'devrem_ip' }));
 
 function extractDeviceToken(req: { header: (name: string) => string | undefined }): string {
   return String(req.header('x-device-token') ?? '').trim();
@@ -583,6 +611,7 @@ deviceReminderPublicRouter.get('/devices/reminders/status', async (req, res, nex
       heartSafeMode: dev.heartConditionSafe,
       soundVolume: dev.soundVolume,
       lastEventId: dev.lastEventId,
+      pollIntervalMs: getRecommendedPollIntervalMs(),
       serverTimeMs: Date.now(),
     });
   } catch (err) {
@@ -591,6 +620,7 @@ deviceReminderPublicRouter.get('/devices/reminders/status', async (req, res, nex
 });
 
 deviceReminderPublicRouter.get('/devices/reminders/poll', async (req, res, next) => {
+  activeDevicePolls += 1;
   try {
     const dev = await findActiveDeviceByToken(extractDeviceToken(req));
     if (!dev) throw unauthorized('Invalid or disabled device reminder token');
@@ -613,6 +643,7 @@ deviceReminderPublicRouter.get('/devices/reminders/poll', async (req, res, next)
       ok: true,
       locked: !unlocked,
       serverTimeMs: Date.now(),
+      pollIntervalMs: getRecommendedPollIntervalMs(),
       userId: dev.userId,
       phoneCode: dev.phoneCode,
       familyId: dev.familyId,
@@ -625,6 +656,8 @@ deviceReminderPublicRouter.get('/devices/reminders/poll', async (req, res, next)
     });
   } catch (err) {
     next(err);
+  } finally {
+    activeDevicePolls = Math.max(0, activeDevicePolls - 1);
   }
 });
 
