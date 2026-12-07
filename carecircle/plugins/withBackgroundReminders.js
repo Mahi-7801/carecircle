@@ -311,6 +311,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
 object ReminderNotifier {
@@ -324,11 +325,20 @@ object ReminderNotifier {
   private var ttsEngine: TextToSpeech? = null
   private var ttsReady = false
   private var pendingSpeechText: String? = null
+  private var pendingSpeechFallback: String? = null
   private var pendingSpeechLang: String = "en"
   private var pendingSpeechVol: Float = 1.0f
   private var pendingUseAlarmStream: Boolean = false
+  private var activeUtteranceId: String? = null
+  private var activeUtteranceFallback: String? = null
+  private var activeUtteranceVol: Float = 1.0f
+  private var activeUtteranceUseAlarm: Boolean = false
   private var alarmPlayer: MediaPlayer? = null
+  private var alarmTargetVolume: Float = 0.85f
   private var alarmStopRunnable: Runnable? = null
+  private var speechTimerRunnable1: Runnable? = null
+  private var speechTimerRunnable2: Runnable? = null
+  private var duckRestoreRunnable: Runnable? = null
 
   private fun rawSoundUri(context: Context, rawName: String, fallbackType: Int): Uri? {
     try {
@@ -467,7 +477,8 @@ object ReminderNotifier {
     spokenText: String,
     payloadJson: String?,
     forceSpeak: Boolean = false,
-    channelKind: String = "urgent"
+    channelKind: String = "urgent",
+    fallbackSpeech: String? = null
   ) {
     val appCtx = context.applicationContext
     if (!ReminderStorage.markDeliveredIfNew(appCtx, dedupeKey)) return
@@ -480,6 +491,12 @@ object ReminderNotifier {
 
     if (channelKind == "sos" || channelKind == "call" || channelKind == "urgent") {
       acquireBriefWakeLock(appCtx)
+    }
+
+    val willSpeak = !vibrateOnly && (forceSpeak || ReminderStorage.isTtsEnabled(appCtx)) && spokenText.isNotBlank()
+    if (willSpeak) {
+      // Pre-warm TTS immediately while notification & opening chime start
+      ensureTtsInitialized(appCtx)
     }
 
     postNotification(appCtx, dedupeKey, title, body, vibrateOnly, channelKind)
@@ -505,10 +522,16 @@ object ReminderNotifier {
       startUrgentAlarmAudio(appCtx, channelKind, audioVol)
     }
 
-    if (!vibrateOnly && (forceSpeak || ReminderStorage.isTtsEnabled(appCtx)) && spokenText.isNotBlank()) {
+    if (willSpeak) {
       acquireBriefWakeLock(appCtx)
       val useAlarmStream = (channelKind == "sos" || channelKind == "urgent")
-      speakAloud(appCtx, spokenText, ReminderStorage.getLang(appCtx), scale, useAlarmStream)
+      val firstDelayMs = when (channelKind) {
+        "sos" -> 950L
+        "urgent" -> 850L
+        "message" -> 350L
+        else -> 450L
+      }
+      scheduleSpeechSequence(appCtx, spokenText, fallbackSpeech, ReminderStorage.getLang(appCtx), scale, useAlarmStream, firstDelayMs, channelKind)
     }
   }
 
@@ -525,14 +548,44 @@ object ReminderNotifier {
       dedupeKey.startsWith("notice:") ||
       dedupeKey.startsWith("task:")
     ) {
+      clearScheduledSpeech()
       stopUrgentAlarmAudio()
     }
+  }
+
+  private fun clearScheduledSpeech() {
+    mainHandler.post {
+      speechTimerRunnable1?.let { mainHandler.removeCallbacks(it) }
+      speechTimerRunnable2?.let { mainHandler.removeCallbacks(it) }
+      duckRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+      speechTimerRunnable1 = null
+      speechTimerRunnable2 = null
+      duckRestoreRunnable = null
+      pendingSpeechText = null
+      pendingSpeechFallback = null
+      activeUtteranceId = null
+      activeUtteranceFallback = null
+      try {
+        ttsEngine?.stop()
+      } catch (_: Throwable) {}
+      setAlarmDucked(false)
+    }
+  }
+
+  private fun setAlarmDucked(ducked: Boolean) {
+    try {
+      val mp = alarmPlayer ?: return
+      val target = if (ducked) minOf(0.06f, alarmTargetVolume * 0.10f) else alarmTargetVolume
+      mp.setVolume(target, target)
+    } catch (_: Throwable) {}
   }
 
   private fun stopUrgentAlarmAudio() {
     mainHandler.post {
       alarmStopRunnable?.let { mainHandler.removeCallbacks(it) }
       alarmStopRunnable = null
+      duckRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+      duckRestoreRunnable = null
       alarmPlayer?.let { player ->
         try {
           if (player.isPlaying) player.stop()
@@ -558,6 +611,7 @@ object ReminderNotifier {
         } catch (_: Throwable) {}
       }
       alarmPlayer = null
+      alarmTargetVolume = volume
 
       val uri = when (channelKind) {
         "call" -> rawSoundUri(context, "cc_call_ring", RingtoneManager.TYPE_RINGTONE)
@@ -605,8 +659,8 @@ object ReminderNotifier {
         alarmPlayer = mp
         val durationMs = when (channelKind) {
           "call" -> 20_000L
-          "sos" -> 15_000L
-          "urgent" -> 10_000L
+          "sos" -> 16_000L
+          "urgent" -> 14_000L
           else -> 6_000L
         }
         val stopTask = Runnable { stopUrgentAlarmAudio() }
@@ -693,7 +747,7 @@ object ReminderNotifier {
 
       if (pi != null) builder.setContentIntent(pi)
       val notif = builder.build()
-      if (!vibrateOnly && (channelKind == "sos" || channelKind == "urgent")) {
+      if (!vibrateOnly && channelKind == "sos") {
         notif.flags = notif.flags or Notification.FLAG_INSISTENT
       }
       nm.notify(notificationIdFor(dedupeKey), notif)
@@ -726,64 +780,203 @@ object ReminderNotifier {
     } catch (_: Throwable) {}
   }
 
+  private fun ensureTtsInitialized(context: Context) {
+    mainHandler.post {
+      if (ttsEngine != null) return@post
+      val engineRef = arrayOfNulls<TextToSpeech>(1)
+      val engine = TextToSpeech(context.applicationContext) { status ->
+        mainHandler.post {
+          if (status == TextToSpeech.SUCCESS) {
+            ttsReady = true
+            try {
+              engineRef[0]?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                  mainHandler.post { setAlarmDucked(true) }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                  mainHandler.post {
+                    if (utteranceId == activeUtteranceId) {
+                      activeUtteranceId = null
+                      activeUtteranceFallback = null
+                      setAlarmDucked(false)
+                    }
+                  }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                  handleTtsError(utteranceId)
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                  handleTtsError(utteranceId)
+                }
+              })
+            } catch (_: Throwable) {}
+            val pText = pendingSpeechText
+            val pFallback = pendingSpeechFallback
+            val pLang = pendingSpeechLang
+            val pVol = pendingSpeechVol
+            val pAlarm = pendingUseAlarmStream
+            pendingSpeechText = null
+            pendingSpeechFallback = null
+            if (!pText.isNullOrBlank()) {
+              ttsEngine?.let { speakNow(it, pText, pFallback, pLang, pVol, pAlarm) }
+            }
+          }
+        }
+      }
+      engineRef[0] = engine
+      ttsEngine = engine
+    }
+  }
+
+  private fun handleTtsError(utteranceId: String?) {
+    mainHandler.post {
+      val fallback = activeUtteranceFallback
+      val eng = ttsEngine
+      if (utteranceId == activeUtteranceId && !fallback.isNullOrBlank() && eng != null && ttsReady) {
+        val vol = activeUtteranceVol
+        val useAlarm = activeUtteranceUseAlarm
+        activeUtteranceFallback = null
+        speakNow(eng, fallback, null, "en", vol, useAlarm)
+      } else {
+        if (utteranceId == activeUtteranceId) {
+          activeUtteranceId = null
+          activeUtteranceFallback = null
+        }
+        setAlarmDucked(false)
+      }
+    }
+  }
+
+  private fun scheduleSpeechSequence(
+    context: Context,
+    text: String,
+    fallbackText: String?,
+    lang: String,
+    volumeScale: Float,
+    useAlarmStream: Boolean,
+    firstDelayMs: Long,
+    channelKind: String
+  ) {
+    mainHandler.post {
+      speechTimerRunnable1?.let { mainHandler.removeCallbacks(it) }
+      speechTimerRunnable2?.let { mainHandler.removeCallbacks(it) }
+      speechTimerRunnable1 = Runnable {
+        speakAloud(context, text, fallbackText, lang, volumeScale, useAlarmStream)
+      }
+      mainHandler.postDelayed(speechTimerRunnable1!!, firstDelayMs)
+
+      if (channelKind == "sos" || channelKind == "urgent") {
+        val repeatDelay = if (channelKind == "sos") 7_800L else 6_800L
+        speechTimerRunnable2 = Runnable {
+          speakAloud(context, text, fallbackText, lang, volumeScale, useAlarmStream)
+        }
+        mainHandler.postDelayed(speechTimerRunnable2!!, repeatDelay)
+      }
+    }
+  }
+
   private fun speakAloud(
     context: Context,
     text: String,
+    fallbackText: String?,
     lang: String,
     volumeScale: Float = 1.0f,
     useAlarmStream: Boolean = false
   ) {
     mainHandler.post {
+      val existing = ttsEngine
+      if (existing != null && ttsReady) {
+        speakNow(existing, text, fallbackText, lang, volumeScale, useAlarmStream)
+        return@post
+      }
       pendingSpeechText = text
+      pendingSpeechFallback = fallbackText
       pendingSpeechLang = lang
       pendingSpeechVol = volumeScale
       pendingUseAlarmStream = useAlarmStream
-      val existing = ttsEngine
-      if (existing != null && ttsReady) {
-        speakNow(existing, text, lang, volumeScale, useAlarmStream)
-        return@post
-      }
-      if (existing == null) {
-        ttsEngine = TextToSpeech(context.applicationContext) { status ->
-          if (status == TextToSpeech.SUCCESS) {
-            ttsReady = true
-            val pText = pendingSpeechText
-            val pLang = pendingSpeechLang
-            val pVol = pendingSpeechVol
-            val pAlarm = pendingUseAlarmStream
-            if (!pText.isNullOrBlank()) {
-              ttsEngine?.let { speakNow(it, pText, pLang, pVol, pAlarm) }
-            }
-          }
+      ensureTtsInitialized(context)
+    }
+  }
+
+  private fun resolveTtsPayload(
+    engine: TextToSpeech,
+    text: String,
+    fallbackText: String?,
+    lang: String
+  ): Pair<String, Locale> {
+    val hasTeluguScript = text.any { it.code in 0x0C00..0x0C7F }
+    if (lang == "te" && hasTeluguScript) {
+      val teCandidates = listOf(Locale("te", "IN"), Locale("te"))
+      for (loc in teCandidates) {
+        val avail = try { engine.isLanguageAvailable(loc) } catch (_: Throwable) { TextToSpeech.LANG_NOT_SUPPORTED }
+        if (avail >= TextToSpeech.LANG_AVAILABLE) {
+          return Pair(text, loc)
         }
       }
     }
+    val englishOrText = if (hasTeluguScript && !fallbackText.isNullOrBlank()) fallbackText.trim() else text
+    val enCandidates = listOf(Locale("en", "IN"), Locale.US, Locale.ENGLISH, Locale.getDefault())
+    for (loc in enCandidates) {
+      val avail = try { engine.isLanguageAvailable(loc) } catch (_: Throwable) { TextToSpeech.LANG_NOT_SUPPORTED }
+      if (avail >= TextToSpeech.LANG_AVAILABLE) {
+        return Pair(englishOrText, loc)
+      }
+    }
+    return Pair(englishOrText, Locale.US)
   }
 
   private fun speakNow(
     engine: TextToSpeech,
     text: String,
+    fallbackText: String?,
     lang: String,
     volumeScale: Float = 1.0f,
     useAlarmStream: Boolean = false
   ) {
     try {
-      val locale = if (lang == "te") Locale("te", "IN") else Locale("en", "IN")
-      engine.language = locale
+      setAlarmDucked(true)
+      duckRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+      val duckFailsafe = Runnable { setAlarmDucked(false) }
+      duckRestoreRunnable = duckFailsafe
+      mainHandler.postDelayed(duckFailsafe, 6_200L)
+
+      val (chosenText, chosenLocale) = resolveTtsPayload(engine, text, fallbackText, lang)
+      try {
+        engine.language = chosenLocale
+      } catch (_: Throwable) {}
       engine.setSpeechRate(0.94f)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        try {
+          engine.setAudioAttributes(
+            AudioAttributes.Builder()
+              .setUsage(if (useAlarmStream) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build()
+          )
+        } catch (_: Throwable) {}
+        val utteranceId = "cc-rem-" + System.currentTimeMillis()
+        activeUtteranceId = utteranceId
+        activeUtteranceFallback = if (!fallbackText.isNullOrBlank() && chosenText != fallbackText.trim()) fallbackText.trim() else null
+        activeUtteranceVol = volumeScale
+        activeUtteranceUseAlarm = useAlarmStream
         val params = Bundle().apply {
-          putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volumeScale.coerceIn(0.05f, 1.0f))
+          putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volumeScale.coerceIn(0.25f, 1.0f))
           if (useAlarmStream) {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ALARM)
           }
         }
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "cc-rem-" + System.currentTimeMillis())
+        engine.speak(chosenText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
       } else {
         @Suppress("DEPRECATION")
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null)
+        engine.speak(chosenText, TextToSpeech.QUEUE_FLUSH, null)
       }
-    } catch (_: Throwable) {}
+    } catch (_: Throwable) {
+      setAlarmDucked(false)
+    }
   }
 }
 `;
@@ -911,7 +1104,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
           channelKind = channelKind
         )
         try {
-          Thread.sleep(5_500L)
+          Thread.sleep(6_800L)
         } catch (_: InterruptedException) {}
       } catch (_: Throwable) {
       } finally {
@@ -1057,7 +1250,7 @@ class ReminderWatchdogReceiver : BroadcastReceiver() {
           }
           if (outcome.hasUrgentAlert) {
             val elapsed = System.currentTimeMillis() - startedAt
-            val holdMs = (6_500L - elapsed).coerceIn(0L, 4_800L)
+            val holdMs = (7_500L - elapsed).coerceIn(0L, 5_500L)
             if (holdMs > 0L) {
               try {
                 Thread.sleep(holdMs)
@@ -1138,7 +1331,7 @@ class ReminderJobService : JobService() {
         }
         if (outcome.hasUrgentAlert) {
           val elapsed = System.currentTimeMillis() - startedAt
-          val holdMs = (6_500L - elapsed).coerceIn(0L, 4_800L)
+          val holdMs = (7_500L - elapsed).coerceIn(0L, 5_500L)
           if (holdMs > 0L) {
             try {
               Thread.sleep(holdMs)
@@ -1307,15 +1500,41 @@ object ReminderPoller {
           val medName = rem.optString("medicineName", "Medicine")
           val dosage = rem.optString("dosage", "")
           val instructions = rem.optString("instructions", "").trim()
+          val foodNote = rem.optString("foodNote", "")
           val timeLabel = rem.optString("timeLabel", "")
           val senior = rem.optString("seniorName", "")
           val seniorPart = if (senior.isNotBlank()) " for $senior" else ""
           val dosagePart = if (dosage.isNotBlank()) ", $dosage" else ""
+          val foodEn = when (foodNote) {
+            "BEFORE_FOOD" -> ", before food"
+            "AFTER_FOOD" -> ", after food"
+            "WITH_FOOD" -> ", with food"
+            else -> ""
+          }
           val instrPart = if (instructions.isNotBlank()) " $instructions" else ""
-          val spoken = "Medicine reminder$seniorPart. Time for $medName$dosagePart.$instrPart"
+          val enSpoken = "Medicine reminder$seniorPart. Time for $medName$dosagePart$foodEn.$instrPart"
+          val foodTe = when (foodNote) {
+            "BEFORE_FOOD" -> ", ఆహారానికి ముందు"
+            "AFTER_FOOD" -> ", ఆహారం తర్వాత"
+            "WITH_FOOD" -> ", ఆహారంతో"
+            else -> ""
+          }
+          val seniorTe = if (senior.isNotBlank()) "$senior కోసం " else ""
+          val teSpoken = seniorTe + "మందు రిమైండర్. $medName$dosagePart$foodTe వేసుకోవాల్సిన సమయం అయింది.$instrPart"
+          val spoken = if (ReminderStorage.getLang(appCtx) == "te") teSpoken else enSpoken
           val body = listOf(dosage, timeLabel, senior).filter { it.isNotBlank() }.joinToString(" · ")
           hasUrgentAlert = true
-          ReminderNotifier.showAndSpeak(appCtx, "med:$occId", "Medicine Time · $medName", body, spoken, ev.toString(), forceSpeak = true, channelKind = "urgent")
+          ReminderNotifier.showAndSpeak(
+            appCtx,
+            "med:$occId",
+            "Medicine Time · $medName",
+            body,
+            spoken,
+            ev.toString(),
+            forceSpeak = true,
+            channelKind = "urgent",
+            fallbackSpeech = enSpoken
+          )
         }
         "alert:appointment" -> {
           val appt = ev.optJSONObject("appointment") ?: continue
@@ -1325,14 +1544,30 @@ object ReminderPoller {
           val timeLabel = appt.optString("timeLabel", "")
           val hospital = appt.optString("hospital", "")
           val reason = appt.optString("reason", "")
-          val spoken = if (kind == "UPCOMING") {
+          val enSpoken = if (kind == "UPCOMING") {
             "Upcoming appointment reminder with $docName at $timeLabel. $reason"
           } else {
             "Appointment alert for $timeLabel with $docName. Please call the doctor now. $reason"
           }
+          val teSpoken = if (kind == "UPCOMING") {
+            "రాబోయే డాక్టర్ అపాయింట్‌మెంట్. $timeLabel గంటలకు $docName గారితో ఉంది. $reason"
+          } else {
+            "$timeLabel డాక్టర్ అపాయింట్‌మెంట్ సమయం అయింది. దయచేసి $docName గారికి కాల్ చేయండి. $reason"
+          }
+          val spoken = if (ReminderStorage.getLang(appCtx) == "te") teSpoken else enSpoken
           val body = listOf(timeLabel, hospital, reason).filter { it.isNotBlank() }.joinToString(" · ")
           hasUrgentAlert = true
-          ReminderNotifier.showAndSpeak(appCtx, "appt:$apptId:$kind", "Doctor Appointment · $docName", body, spoken, ev.toString(), forceSpeak = true, channelKind = "urgent")
+          ReminderNotifier.showAndSpeak(
+            appCtx,
+            "appt:$apptId:$kind",
+            "Doctor Appointment · $docName",
+            body,
+            spoken,
+            ev.toString(),
+            forceSpeak = true,
+            channelKind = "urgent",
+            fallbackSpeech = enSpoken
+          )
         }
         "alert:sos" -> {
           val sev = ev.optJSONObject("event") ?: continue

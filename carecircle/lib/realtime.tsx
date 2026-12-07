@@ -686,8 +686,10 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       } else if (opts?.playBell) {
         void playSound('message');
       }
-      if (ttsRef.current) {
-        const delayMs = opts?.playAlert ? 420 : opts?.playBell ? 180 : 60;
+      const shouldSpeak = Boolean(ttsRef.current || opts?.urgent);
+      if (shouldSpeak) {
+        // Let opening alert chime ring briefly before TTS speaks so Android audio focus does not clip voice
+        const delayMs = opts?.playAlert ? 950 : opts?.playBell ? 220 : 80;
         const speechOpts =
           opts?.fallbackText || opts?.urgent
             ? {
@@ -696,16 +698,16 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
             }
             : undefined;
         medSpeechTimerRef.current = setTimeout(() => {
-          if (ttsRef.current && !isSosAlarmActive()) {
+          if ((ttsRef.current || opts?.urgent) && !isSosAlarmActive()) {
             speakReminder(speechText, langRef.current, speechOpts);
           }
         }, delayMs);
         if (opts?.repeat !== false) {
           medRepeatTimerRef.current = setTimeout(() => {
-            if (ttsRef.current && !isSosAlarmActive()) {
+            if ((ttsRef.current || opts?.urgent) && !isSosAlarmActive()) {
               speakReminder(speechText, langRef.current, speechOpts);
             }
-          }, 13_000);
+          }, 12_500);
         }
       } else if (!opts?.playAlert) {
         void playSound('alert');
@@ -757,9 +759,19 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
       if (!isSosAlarmActive()) {
         incomingMedOccRef.current = reminder.occurrenceId;
-        scheduleAlertVoice(buildMedicineReminderSpeech(reminder, tRef.current), {
+        const speech = buildMedicineReminderSpeech(reminder, tRef.current);
+        const medLabel = [reminder.medicineName, reminder.dosage].filter(Boolean).join(', ');
+        const enParts = [`Medicine reminder, ${medLabel}`];
+        if (reminder.seniorName) enParts.push(`for ${reminder.seniorName}`);
+        if (reminder.foodNote === 'BEFORE_FOOD') enParts.push('before food');
+        else if (reminder.foodNote === 'AFTER_FOOD') enParts.push('after food');
+        else if (reminder.foodNote === 'WITH_FOOD') enParts.push('with food');
+        const enFallback = `${enParts.join(', ')}.${reminder.instructions?.trim() ? ` ${reminder.instructions.trim()}` : ''}`;
+        scheduleAlertVoice(speech, {
           playAlert: true,
           urgent: true,
+          repeat: true,
+          fallbackText: enFallback,
         });
         setIncomingMedReminder(reminder);
       }

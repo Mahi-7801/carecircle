@@ -777,6 +777,11 @@ async function loadAvailableVoiceLangs(): Promise<string[]> {
   return loadingVoicesPromise;
 }
 
+if (Platform.OS !== 'web') {
+  // Pre-warm available TTS voice locales at startup so first reminder never hits cold-start timeout
+  void loadAvailableVoiceLangs();
+}
+
 function pickBestSpeechConfig(
   text: string,
   lang: string,
@@ -856,7 +861,7 @@ export function speakReminder(
     if (seq !== speechSeq) return;
     await Promise.race([
       loadAvailableVoiceLangs(),
-      new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 120)),
+      new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 450)),
     ]);
     if (seq !== speechSeq || isVibrateOnlyActive()) return;
     const { speakText, locale } = pickBestSpeechConfig(clean, lang, opts?.fallbackText);
@@ -869,19 +874,35 @@ export function speakReminder(
     if (shouldDuck && sosAlarmActive) {
       setSosAlarmDucked(true);
     }
-    try {
-      Speech.speak(speakText, {
-        ...(locale ? { language: locale } : {}),
-        rate: 0.94,
-        pitch: 1.0,
-        volume: speechVol,
-        onDone: restoreAlarm,
-        onStopped: restoreAlarm,
-        onError: restoreAlarm,
-      });
-    } catch {
-      restoreAlarm();
-    }
+    const fallbackClean = opts?.fallbackText?.trim();
+    const speakUtterance = (utteranceText: string, utteranceLocale: string | undefined, allowFallbackRetry: boolean) => {
+      try {
+        Speech.speak(utteranceText, {
+          ...(utteranceLocale ? { language: utteranceLocale } : {}),
+          rate: 0.94,
+          pitch: 1.0,
+          volume: speechVol,
+          onDone: restoreAlarm,
+          onStopped: restoreAlarm,
+          onError: () => {
+            if (allowFallbackRetry && fallbackClean && fallbackClean !== utteranceText && seq === speechSeq && !isVibrateOnlyActive()) {
+              const enFallbackConfig = pickBestSpeechConfig(fallbackClean, 'en');
+              speakUtterance(enFallbackConfig.speakText, enFallbackConfig.locale, false);
+              return;
+            }
+            restoreAlarm();
+          },
+        });
+      } catch {
+        if (allowFallbackRetry && fallbackClean && fallbackClean !== utteranceText && seq === speechSeq && !isVibrateOnlyActive()) {
+          const enFallbackConfig = pickBestSpeechConfig(fallbackClean, 'en');
+          speakUtterance(enFallbackConfig.speakText, enFallbackConfig.locale, false);
+          return;
+        }
+        restoreAlarm();
+      }
+    };
+    speakUtterance(speakText, locale, true);
   };
 
   try {
