@@ -1522,7 +1522,9 @@ export default function HomeScreen() {
         androidHealth &&
         (!androidHealth.notificationsEnabled ||
           !androidHealth.exactAlarmAllowed ||
-          !androidHealth.batteryOptimizationIgnored) && (
+          !androidHealth.batteryOptimizationIgnored ||
+          !androidHealth.enabled ||
+          !androidHealth.hasToken) && (
           <Card style={{ marginBottom: spacing.md, borderColor: colors.warning, borderWidth: 1, backgroundColor: colors.warningLight }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
               <Ionicons name="shield-half-outline" size={20} color={colors.warningDark} />
@@ -1531,7 +1533,9 @@ export default function HomeScreen() {
                   {t('profile.androidProtectionTitle')}
                 </T>
                 <T size="xs" color={colors.warningDark} style={{ marginTop: 2 }}>
-                  {t('profile.androidProtectionWarn')}
+                  {!androidHealth.enabled || !androidHealth.hasToken
+                    ? t('profile.androidPairingWait')
+                    : t('profile.androidProtectionWarn')}
                 </T>
               </View>
             </View>

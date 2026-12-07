@@ -68,15 +68,21 @@ type NativeBackgroundReminderBridge = {
     supported: boolean;
     enabled: boolean;
     hasToken: boolean;
+    apiBase?: string;
     exactAlarmAllowed?: boolean;
     batteryOptimizationIgnored?: boolean;
     notificationsEnabled?: boolean;
     lastEventId?: number;
     serviceRunning?: boolean;
+    lastPollAtMs?: number;
+    lastPollCode?: number;
+    lastPollError?: string;
   }>;
+  triggerClosedAppTest?: () => Promise<boolean>;
   openExactAlarmSettings?: () => void;
   openBatterySettings?: () => void;
   openAppNotificationSettings?: () => void;
+  openAutostartSettings?: () => void;
 };
 
 const nativeReminderBridge =
@@ -168,6 +174,13 @@ export type PollEventsResponse = {
 };
 
 export type AndroidBgHealth = {
+  enabled: boolean;
+  hasToken: boolean;
+  apiBase: string;
+  serviceRunning: boolean;
+  lastPollAtMs: number;
+  lastPollCode: number;
+  lastPollError: string;
   exactAlarmAllowed: boolean;
   batteryOptimizationIgnored: boolean;
   notificationsEnabled: boolean;
@@ -198,9 +211,11 @@ export type BackgroundRemindersContextValue = {
   }) => Promise<void>;
   androidHealth: AndroidBgHealth | null;
   refreshAndroidHealth: () => Promise<void>;
+  triggerClosedAppTest: () => Promise<boolean>;
   openExactAlarmSettings: () => void;
   openBatterySettings: () => void;
   openAppNotificationSettings: () => void;
+  openAutostartSettings: () => void;
 };
 
 const BackgroundRemindersContext = createContext<BackgroundRemindersContextValue | null>(null);
@@ -708,12 +723,28 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     try {
       const s = await nativeReminderBridge.getStatus();
       setAndroidHealth({
+        enabled: s.enabled ?? false,
+        hasToken: s.hasToken ?? false,
+        apiBase: s.apiBase ?? '',
+        serviceRunning: s.serviceRunning ?? false,
+        lastPollAtMs: s.lastPollAtMs ?? 0,
+        lastPollCode: s.lastPollCode ?? 0,
+        lastPollError: s.lastPollError ?? '',
         exactAlarmAllowed: s.exactAlarmAllowed ?? true,
         batteryOptimizationIgnored: s.batteryOptimizationIgnored ?? true,
         notificationsEnabled: s.notificationsEnabled ?? true,
       });
     } catch {
       /* ignore native status query errors */
+    }
+  }, []);
+
+  const triggerClosedAppTest = useCallback(async (): Promise<boolean> => {
+    if (Platform.OS !== 'android' || !nativeReminderBridge?.triggerClosedAppTest) return false;
+    try {
+      return await nativeReminderBridge.triggerClosedAppTest();
+    } catch {
+      return false;
     }
   }, []);
 
@@ -729,14 +760,25 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     try { nativeReminderBridge?.openAppNotificationSettings?.(); } catch { /* ignore */ }
   }, []);
 
+  const openAutostartSettings = useCallback(() => {
+    try { nativeReminderBridge?.openAutostartSettings?.(); } catch { /* ignore */ }
+  }, []);
+
   useEffect(() => {
     if (!ready || Platform.OS !== 'android') return;
-    void refreshAndroidHealth();
+    const t0 = setTimeout(() => { void refreshAndroidHealth(); }, 450);
+    const t1 = setTimeout(() => { void refreshAndroidHealth(); }, 1_800);
+    const interval = setInterval(() => { void refreshAndroidHealth(); }, 8_000);
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') void refreshAndroidHealth();
     });
-    return () => sub.remove();
-  }, [ready, refreshAndroidHealth]);
+    return () => {
+      clearTimeout(t0);
+      clearTimeout(t1);
+      clearInterval(interval);
+      sub.remove();
+    };
+  }, [ready, pairInfo?.token, bgEnabled, refreshAndroidHealth]);
 
   const value = useMemo<BackgroundRemindersContextValue>(
     () => ({
@@ -760,9 +802,11 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       saveHeartSafetySettings,
       androidHealth,
       refreshAndroidHealth,
+      triggerClosedAppTest,
       openExactAlarmSettings,
       openBatterySettings,
       openAppNotificationSettings,
+      openAutostartSettings,
     }),
     [
       nativeSupported,
@@ -785,9 +829,11 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       saveHeartSafetySettings,
       androidHealth,
       refreshAndroidHealth,
+      triggerClosedAppTest,
       openExactAlarmSettings,
       openBatterySettings,
       openAppNotificationSettings,
+      openAutostartSettings,
     ],
   );
 

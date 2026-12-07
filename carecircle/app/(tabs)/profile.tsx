@@ -45,9 +45,11 @@ export default function ProfileScreen() {
     webNotificationPermission,
     requestWebNotificationPermission,
     androidHealth,
+    triggerClosedAppTest,
     openExactAlarmSettings,
     openBatterySettings,
     openAppNotificationSettings,
+    openAutostartSettings,
   } = useBackgroundReminders();
   const [refreshing, setRefreshing] = useState(false);
   const [langOpen, setLangOpen] = useState(false);
@@ -390,7 +392,9 @@ export default function ProfileScreen() {
                       backgroundColor:
                         androidHealth.notificationsEnabled &&
                           androidHealth.exactAlarmAllowed &&
-                          androidHealth.batteryOptimizationIgnored
+                          androidHealth.batteryOptimizationIgnored &&
+                          androidHealth.enabled &&
+                          androidHealth.hasToken
                           ? colors.successLight
                           : colors.warningLight,
                     },
@@ -400,7 +404,9 @@ export default function ProfileScreen() {
                     name={
                       androidHealth.notificationsEnabled &&
                         androidHealth.exactAlarmAllowed &&
-                        androidHealth.batteryOptimizationIgnored
+                        androidHealth.batteryOptimizationIgnored &&
+                        androidHealth.enabled &&
+                        androidHealth.hasToken
                         ? 'shield-checkmark'
                         : 'shield-half-outline'
                     }
@@ -408,7 +414,9 @@ export default function ProfileScreen() {
                     color={
                       androidHealth.notificationsEnabled &&
                         androidHealth.exactAlarmAllowed &&
-                        androidHealth.batteryOptimizationIgnored
+                        androidHealth.batteryOptimizationIgnored &&
+                        androidHealth.enabled &&
+                        androidHealth.hasToken
                         ? colors.success
                         : colors.warningDark
                     }
@@ -423,53 +431,77 @@ export default function ProfileScreen() {
                     color={
                       androidHealth.notificationsEnabled &&
                         androidHealth.exactAlarmAllowed &&
-                        androidHealth.batteryOptimizationIgnored
+                        androidHealth.batteryOptimizationIgnored &&
+                        androidHealth.enabled &&
+                        androidHealth.hasToken
                         ? colors.success
                         : colors.warningDark
                     }
                     style={{ marginTop: 2 }}
                   >
-                    {androidHealth.notificationsEnabled &&
-                      androidHealth.exactAlarmAllowed &&
-                      androidHealth.batteryOptimizationIgnored
-                      ? t('profile.androidProtectionOk')
-                      : t('profile.androidProtectionWarn')}
+                    {!androidHealth.enabled || !androidHealth.hasToken
+                      ? t('profile.androidPairingWait')
+                      : androidHealth.notificationsEnabled &&
+                          androidHealth.exactAlarmAllowed &&
+                          androidHealth.batteryOptimizationIgnored
+                        ? t('profile.androidProtectionOk')
+                        : t('profile.androidProtectionWarn')}
+                  </T>
+                  <T size="xs" color={colors.textMuted} style={{ marginTop: 3 }}>
+                    {`Service: ${androidHealth.serviceRunning ? 'Active (:reminders)' : 'Watchdog Idle'} · Token: ${androidHealth.hasToken ? 'Paired' : 'Missing'} · Poll: ${
+                      androidHealth.lastPollAtMs > 0
+                        ? `HTTP ${androidHealth.lastPollCode || 'ERR'}${androidHealth.lastPollError ? ` (${androidHealth.lastPollError})` : ''} (${Math.max(0, Math.round((Date.now() - androidHealth.lastPollAtMs) / 1000))}s ago)`
+                      : 'Pending'
+                    }`}
                   </T>
                 </View>
               </View>
-              {(!androidHealth.notificationsEnabled ||
-                !androidHealth.exactAlarmAllowed ||
-                !androidHealth.batteryOptimizationIgnored) && (
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: 4 }}>
-                    {!androidHealth.notificationsEnabled && (
-                      <Button
-                        title={t('profile.allowNotifications')}
-                        size="sm"
-                        variant="outline"
-                        icon="notifications-outline"
-                        onPress={openAppNotificationSettings}
-                      />
-                    )}
-                    {!androidHealth.exactAlarmAllowed && (
-                      <Button
-                        title={t('profile.allowExactAlarms')}
-                        size="sm"
-                        variant="outline"
-                        icon="alarm-outline"
-                        onPress={openExactAlarmSettings}
-                      />
-                    )}
-                    {!androidHealth.batteryOptimizationIgnored && (
-                      <Button
-                        title={t('profile.allowBatteryUnrestricted')}
-                        size="sm"
-                        variant="outline"
-                        icon="battery-charging-outline"
-                        onPress={openBatterySettings}
-                      />
-                    )}
-                  </View>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: 4 }}>
+                {!androidHealth.notificationsEnabled && (
+                  <Button
+                    title={t('profile.allowNotifications')}
+                    size="sm"
+                    variant="outline"
+                    icon="notifications-outline"
+                    onPress={openAppNotificationSettings}
+                  />
                 )}
+                {!androidHealth.exactAlarmAllowed && (
+                  <Button
+                    title={t('profile.allowExactAlarms')}
+                    size="sm"
+                    variant="outline"
+                    icon="alarm-outline"
+                    onPress={openExactAlarmSettings}
+                  />
+                )}
+                {!androidHealth.batteryOptimizationIgnored && (
+                  <Button
+                    title={t('profile.allowBatteryUnrestricted')}
+                    size="sm"
+                    variant="outline"
+                    icon="battery-charging-outline"
+                    onPress={openBatterySettings}
+                  />
+                )}
+                <Button
+                  title={t('profile.allowAutostart')}
+                  size="sm"
+                  variant="outline"
+                  icon="rocket-outline"
+                  onPress={openAutostartSettings}
+                />
+                <Button
+                  title={t('profile.testClosedAppBtn')}
+                  size="sm"
+                  variant="outline"
+                  icon="volume-high-outline"
+                  onPress={async () => {
+                    const ok = await triggerClosedAppTest();
+                    if (ok) setToast(t('profile.testClosedAppScheduled'));
+                  }}
+                />
+              </View>
             </View>
             <View style={styles.divider} />
           </>

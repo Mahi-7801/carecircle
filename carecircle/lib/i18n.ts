@@ -723,6 +723,10 @@ const en: Record<string, string> = {
   'profile.allowExactAlarms': 'Allow Alarms & Reminders',
   'profile.allowBatteryUnrestricted': 'Set Battery Unrestricted',
   'profile.allowNotifications': 'Enable Notifications',
+  'profile.allowAutostart': 'Allow Autostart (Xiaomi/Vivo/Oppo)',
+  'profile.testClosedAppBtn': 'Test 5s Closed-App Alert',
+  'profile.testClosedAppScheduled': 'Scheduled! Swipe CareCircle closed now — siren will ring in 5 seconds.',
+  'profile.androidPairingWait': 'Pairing this device for closed-app & logged-out alerts…',
 
   // ---- errors ----
   'err.400': 'Please check the details and try again.',
@@ -1458,6 +1462,10 @@ const te: Record<string, string> = {
   'profile.allowExactAlarms': 'అలారాలు & రిమైండర్లు అనుమతించండి',
   'profile.allowBatteryUnrestricted': 'బ్యాటరీ అన్‌రిస్ట్రిక్టెడ్ పెట్టండి',
   'profile.allowNotifications': 'నోటిఫికేషన్లు ఆన్ చేయండి',
+  'profile.allowAutostart': 'ఆటోస్టార్ట్ అనుమతించండి (Xiaomi/Vivo/Oppo)',
+  'profile.testClosedAppBtn': '5సె. క్లోజ్-యాప్ అలర్ట్ టెస్ట్',
+  'profile.testClosedAppScheduled': 'టెస్ట్ సెట్ అయ్యింది! ఇప్పుడే యాప్ క్లోజ్ చేయండి — 5 సెకన్లలో SOS శబ్దం వస్తుంది.',
+  'profile.androidPairingWait': 'యాప్ క్లోజ్ & లాగ్అవుట్ అలర్ట్ల కోసం పరికరం జత అవుతోంది…',
 
   // ---- errors ----
   'err.400': 'వివరాలు తనిఖీ చేసి మళ్ళీ ప్రయత్నించండి.',
