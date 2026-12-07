@@ -478,12 +478,13 @@ export interface AppointmentReminderEvent {
 
 export interface DeviceUpcomingScheduleItem {
   dedupeKey: string;
-  kind: 'MEDICINE' | 'APPOINTMENT_DUE' | 'APPOINTMENT_UPCOMING';
+  kind: 'MEDICINE' | 'APPOINTMENT_DUE' | 'APPOINTMENT_UPCOMING' | 'TASK_DUE';
   familyId: number;
   familyName: string | null;
   occurrenceId?: number;
   appointmentId?: number;
   medicineId?: number;
+  taskId?: number;
   triggerAtUtcMs: number;
   scheduledAt: string;
   timeLabel: string;
@@ -492,7 +493,8 @@ export interface DeviceUpcomingScheduleItem {
   spokenText: string;
   payload:
     | { type: 'alert:medicine'; familyId: number; reminder: MedicineReminderEvent }
-    | { type: 'alert:appointment'; familyId: number; appointment: AppointmentReminderEvent };
+    | { type: 'alert:appointment'; familyId: number; appointment: AppointmentReminderEvent }
+    | ({ type: 'alert:voice_notice'; familyId: number } & Partial<FamilyVoiceNoticeEvent>);
 }
 
 export type FeatureKey =
@@ -759,6 +761,7 @@ export interface FamilyVoiceNoticeEvent {
   reason?: string | null;
   dateStr?: string | null;
   timeLabel?: string | null;
+  taskId?: number | null;
   taskTitle?: string | null;
   priority?: string | null;
   category?: string | null;

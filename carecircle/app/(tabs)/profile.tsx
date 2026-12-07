@@ -354,7 +354,6 @@ export default function ProfileScreen() {
         <View style={styles.divider} />
         <Pressable
           onPress={() => {
-            if (!requireFeatureOrPrompt('backgroundReminders', t('plans.lockedBg'))) return;
             void setBgRemindersEnabled(!bgEnabled);
           }}
           style={styles.prefRow}
@@ -374,7 +373,6 @@ export default function ProfileScreen() {
             <Switch
               value={bgEnabled}
               onValueChange={(v) => {
-                if (!requireFeatureOrPrompt('backgroundReminders', t('plans.lockedBg'))) return;
                 void setBgRemindersEnabled(v);
               }}
               trackColor={{ false: colors.borderStrong, true: colors.primaryLight }}
@@ -456,7 +454,6 @@ export default function ProfileScreen() {
                       variant="outline"
                       icon="shield-checkmark-outline"
                       onPress={() => {
-                        if (!requireFeatureOrPrompt('backgroundReminders', t('plans.lockedBg'))) return;
                         void setBgRemindersEnabled(true);
                       }}
                     />

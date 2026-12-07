@@ -251,7 +251,13 @@ export async function publishReminderEvent(params: {
     params.eventType === 'alert:sos' ||
     params.eventType === 'alert:sos:location' ||
     params.eventType === 'alert:sos:updated' ||
-    (params.eventType === 'alert:voice_notice' && params.payload?.noticeKind === 'CHECKIN_OVERDUE') ||
+    params.eventType === 'alert:medicine' ||
+    params.eventType === 'alert:medicine:updated' ||
+    params.eventType === 'alert:handled' ||
+    params.eventType === 'alert:appointment' ||
+    params.eventType === 'alert:appointment:updated' ||
+    params.eventType === 'alert:voice_notice' ||
+    params.eventType === 'schedule:sync' ||
     params.eventType === 'call:invite' ||
     params.eventType === 'call:status' ||
     params.eventType === 'chat:message';

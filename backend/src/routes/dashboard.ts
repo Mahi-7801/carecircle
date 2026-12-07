@@ -624,25 +624,13 @@ deviceReminderPublicRouter.get('/devices/reminders/poll', async (req, res, next)
   try {
     const dev = await findActiveDeviceByToken(extractDeviceToken(req));
     if (!dev) throw unauthorized('Invalid or disabled device reminder token');
-    const unlocked = !dev.familyId || (await isFamilyFeatureUnlocked(dev.familyId, 'backgroundReminders'));
     const afterIdRaw = Number(req.query.afterId ?? 0);
     const afterId = Number.isFinite(afterIdRaw) && afterIdRaw > 0 ? Math.floor(afterIdRaw) : 0;
     const result = await pollDeviceReminderEvents({ device: dev, afterId });
-    const events = unlocked
-      ? result.events
-      : result.events.filter(
-        (ev) =>
-          ev?.type === 'alert:sos' ||
-          ev?.type === 'alert:sos:location' ||
-          ev?.type === 'alert:sos:updated' ||
-          (ev?.type === 'alert:voice_notice' && ev?.noticeKind === 'CHECKIN_OVERDUE') ||
-          ev?.type === 'call:invite' ||
-          ev?.type === 'call:status' ||
-          ev?.type === 'chat:message'
-      );
+    const events = result.events;
     res.json({
       ok: true,
-      locked: !unlocked,
+      locked: false,
       serverTimeMs: Date.now(),
       pollIntervalMs: getRecommendedPollIntervalMs(),
       userId: dev.userId,
@@ -666,18 +654,6 @@ deviceReminderPublicRouter.get('/devices/reminders/upcoming', async (req, res, n
   try {
     const dev = await findActiveDeviceByToken(extractDeviceToken(req));
     if (!dev) throw unauthorized('Invalid or disabled device reminder token');
-    if (dev.familyId && !(await isFamilyFeatureUnlocked(dev.familyId, 'backgroundReminders'))) {
-      res.json({
-        ok: true,
-        locked: true,
-        serverTimeMs: Date.now(),
-        familyId: dev.familyId,
-        familyName: dev.familyName,
-        userName: dev.userName,
-        items: [],
-      });
-      return;
-    }
     const items = await listUpcomingSchedulesForDevice(dev);
     res.json({
       ok: true,

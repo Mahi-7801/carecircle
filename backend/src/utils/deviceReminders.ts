@@ -30,12 +30,13 @@ export interface ActiveDeviceContext {
 
 export interface UpcomingScheduleItem {
   dedupeKey: string;
-  kind: 'MEDICINE' | 'APPOINTMENT_DUE' | 'APPOINTMENT_UPCOMING';
+  kind: 'MEDICINE' | 'APPOINTMENT_DUE' | 'APPOINTMENT_UPCOMING' | 'TASK_DUE';
   familyId: number;
   familyName: string | null;
   occurrenceId?: number;
   appointmentId?: number;
   medicineId?: number;
+  taskId?: number;
   triggerAtUtcMs: number;
   scheduledAt: string;
   timeLabel: string;
@@ -501,6 +502,20 @@ export async function pollDeviceReminderEvents(params: {
            AND ee.status = 'ACTIVE'
            AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 MINUTE)
          )
+         OR (
+           e.event_type = 'alert:medicine'
+           AND occ.status = 'NOTIFIED'
+           AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 MINUTE)
+         )
+         OR (
+           e.event_type = 'alert:appointment'
+           AND appt.status = 'SCHEDULED'
+           AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 MINUTE)
+         )
+         OR (
+           e.event_type = 'alert:voice_notice'
+           AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE)
+         )
        )
        AND ack.event_id IS NULL
        AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 25 MINUTE)
@@ -564,7 +579,7 @@ export async function ackDeviceReminderEvent(deviceId: number, eventId: number):
 }
 
 export async function listUpcomingSchedulesForDevice(device: ActiveDeviceContext): Promise<UpcomingScheduleItem[]> {
-  await ensureDeviceReminderSchema();
+  await Promise.all([ensureDeviceReminderSchema(), ensureCareModuleSchema().catch(() => {})]);
   const nowMs = Date.now();
   const minWindowMs = nowMs - 2 * 60_000;
   const maxWindowMs = nowMs + 36 * 3600_000;
@@ -768,6 +783,81 @@ export async function listUpcomingSchedulesForDevice(device: ActiveDeviceContext
           });
         }
       }
+    }
+  }
+
+  // 3. Upcoming care tasks with due times for active family memberships
+  if (device.memberFamilyIds.length > 0) {
+    const placeholders = device.memberFamilyIds.map(() => '?').join(', ');
+    const [taskRows] = await pool
+      .execute(
+        `SELECT t.id AS task_id, t.family_id, t.title, t.priority, t.assigned_to,
+                DATE_FORMAT(t.due_at, '%Y-%m-%d %H:%i:%s') AS due_at_str,
+                f.name AS family_name, f.timezone AS family_tz,
+                sp.full_name AS creator_name
+         FROM care_tasks t
+         JOIN families f ON f.id = t.family_id
+         LEFT JOIN user_profiles sp ON sp.user_id = t.created_by
+         WHERE t.family_id IN (${placeholders})
+           AND t.status IN ('TODO', 'IN_PROGRESS')
+           AND t.due_at IS NOT NULL
+           AND t.reminded_at IS NULL
+           AND (t.assigned_to IS NULL OR t.assigned_to = ?)
+           AND t.due_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 18 HOUR)
+                            AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 42 HOUR)
+         ORDER BY t.due_at ASC
+         LIMIT 40`,
+        [...device.memberFamilyIds, device.userId]
+      )
+      .catch(() => [[]] as unknown[]);
+
+    for (const raw of taskRows as Record<string, any>[]) {
+      const dueStr = String(raw.due_at_str ?? '');
+      if (dueStr.length < 19) continue;
+      const datePart = dueStr.slice(0, 10);
+      const timePart = dueStr.slice(11, 19);
+      const familyTz = (raw.family_tz as string | null) ?? 'Asia/Kolkata';
+      const dueUtcMs = zonedDateTimeToUtc(datePart, timePart, familyTz).getTime();
+      if (dueUtcMs < minWindowMs || dueUtcMs > maxWindowMs) continue;
+
+      const taskId = Number(raw.task_id);
+      const familyId = Number(raw.family_id);
+      const familyName = raw.family_name ? String(raw.family_name) : null;
+      const creatorName = String(raw.creator_name ?? 'Family member');
+      const title = String(raw.title ?? 'Care task');
+      const priority = String(raw.priority ?? 'MEDIUM');
+      const timeLabel = formatTimeLabel(timePart);
+      const spokenText = raw.assigned_to
+        ? `Care task reminder due now at ${timeLabel}. ${title}. Assigned by ${creatorName}.`
+        : `Care task reminder due now at ${timeLabel} for ${familyName ?? 'family'}: ${title}.`;
+
+      items.push({
+        dedupeKey: `task:${taskId}`,
+        kind: 'TASK_DUE',
+        familyId,
+        familyName,
+        taskId,
+        triggerAtUtcMs: dueUtcMs,
+        scheduledAt: dueStr,
+        timeLabel,
+        title: `Task Due · ${title}`,
+        body: `Due at ${timeLabel} · ${priority}`,
+        spokenText,
+        payload: {
+          type: 'alert:voice_notice',
+          familyId,
+          noticeKind: 'TASK_DUE',
+          taskId,
+          title: `Task Due · ${title}`,
+          body: `Due at ${timeLabel} · ${priority}`,
+          spokenText,
+          actorName: creatorName,
+          taskTitle: title,
+          priority,
+          timeLabel,
+          route: '/tasks',
+        },
+      });
     }
   }
 

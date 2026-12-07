@@ -96,7 +96,7 @@ function startWorkerLoops(): void {
   timers.push(setInterval(safeRun(occurrenceGenerator), GENERATOR_INTERVAL_MS));
   timers.push(setInterval(safeRun(runDueMedicineGuard), DUE_REMINDER_INTERVAL_MS));
   timers.push(setInterval(safeRun(runDueAppointmentGuard), DUE_REMINDER_INTERVAL_MS));
-  timers.push(setInterval(safeRun(runDueTaskGuard), 15_000));
+  timers.push(setInterval(safeRun(runDueTaskGuard), DUE_REMINDER_INTERVAL_MS));
   timers.push(setInterval(safeRun(runOutboxGuard), OUTBOX_INTERVAL_MS));
   timers.push(setInterval(safeRun(escalator), ESCALATION_INTERVAL_MS));
   timers.push(setInterval(safeRun(checkInMonitor), CHECKIN_INTERVAL_MS));
@@ -107,7 +107,7 @@ function startWorkerLoops(): void {
   setTimeout(safeRun(runDueAppointmentGuard), 2_500).unref?.();
   setTimeout(safeRun(runDueTaskGuard), 3_000).unref?.();
   console.log(
-    '[workers] leader acquired -> started: occurrenceGenerator, dueMedicineReminderWorker (2s), dueAppointmentReminderWorker (2s), dueTaskReminderWorker (15s), outboxSender, escalator, checkInMonitor'
+    '[workers] leader acquired -> started: occurrenceGenerator, dueMedicineReminderWorker (2s), dueAppointmentReminderWorker (2s), dueTaskReminderWorker (2s), outboxSender, escalator, checkInMonitor'
   );
 }
 
@@ -202,6 +202,11 @@ export async function triggerOccurrenceGeneration(): Promise<void> {
 /** Trigger an immediate check for due doctor appointments (safe to fire-and-forget on save). */
 export async function triggerAppointmentReminderCheck(): Promise<void> {
   await runDueAppointmentGuard();
+}
+
+/** Trigger an immediate check for due care tasks (safe to fire-and-forget on save). */
+export async function triggerTaskReminderCheck(): Promise<void> {
+  await runDueTaskGuard();
 }
 
 /** Flush queued chat/call/alert Expo Push deliveries right away instead of waiting for the 15s interval. */
@@ -741,6 +746,7 @@ async function dueMedicineReminderWorker(): Promise<void> {
   }
   if (triggered > 0) {
     console.log(`[dueMedicineReminderWorker] triggered ${triggered} due medicine reminder(s)`);
+    void triggerOutboxSend().catch(() => {});
   }
 }
 
@@ -908,6 +914,7 @@ async function dueAppointmentReminderWorker(): Promise<void> {
   }
   if (triggered > 0) {
     console.log(`[dueAppointmentReminderWorker] triggered ${triggered} appointment alert(s)`);
+    void triggerOutboxSend().catch(() => {});
   }
 }
 
@@ -1048,6 +1055,7 @@ async function dueTaskReminderWorker(): Promise<void> {
      LIMIT 80`
   ).catch(() => [[]] as unknown[]);
 
+  let triggeredTasks = 0;
   for (const raw of rows as Record<string, any>[]) {
     const dueStr = String(raw.due_at_str ?? '');
     if (dueStr.length < 19) continue;
@@ -1065,6 +1073,7 @@ async function dueTaskReminderWorker(): Promise<void> {
       [taskId]
     );
     if (Number((upd as { affectedRows: number }).affectedRows ?? 0) !== 1) continue;
+    triggeredTasks++;
 
     const familyId = Number(raw.family_id);
     const assignedTo = raw.assigned_to ? Number(raw.assigned_to) : null;
@@ -1096,6 +1105,7 @@ async function dueTaskReminderWorker(): Promise<void> {
         type: 'alert:voice_notice',
         familyId,
         noticeKind: 'TASK_DUE',
+        taskId,
         title: `Task Due · ${title}`,
         body: `Due at ${timeLabel} · ${String(raw.priority ?? 'MEDIUM')}`,
         spokenText,
@@ -1106,6 +1116,9 @@ async function dueTaskReminderWorker(): Promise<void> {
         route: '/tasks',
       },
     }).catch(() => { });
+  }
+  if (triggeredTasks > 0) {
+    void triggerOutboxSend().catch(() => {});
   }
 }
 

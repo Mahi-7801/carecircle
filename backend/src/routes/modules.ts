@@ -4,12 +4,13 @@ import { z } from 'zod';
 import { pool } from '../config/db.js';
 import { requireAuth, type AuthedRequest } from '../middleware/auth.js';
 import { requireFamily, assertMemberOfFamily, type FamilyAccess } from '../middleware/family.js';
-import { publishReminderEvent } from '../realtime/hub.js';
+import { broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
 import { ensureCareModuleSchema } from '../utils/careModuleSchema.js';
 import { badRequest, notFound, unauthorized } from '../utils/errors.js';
 import { inferMediaKind, MAX_MEDIA_BYTES, resolveStoredFilePath, saveMediaAsset } from '../utils/mediaStorage.js';
 import { formatTimeLabel, toUtcIso } from '../utils/time.js';
 import { verifyAccessToken } from '../utils/tokens.js';
+import { triggerOutboxSend, triggerTaskReminderCheck } from '../workers/index.js';
 import { emitFamilyGroupChatMessage } from './chat.js';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?$/);
@@ -124,11 +125,16 @@ tasksRouter.post('/families/:familyId/tasks', requireFamily, async (req, res, ne
             route: '/tasks',
           },
         }).catch(() => {});
+        void triggerOutboxSend().catch(() => {});
       } catch {
         /* non-blocking notification */
       }
     }
 
+    if (dueNorm) {
+      broadcastToPairedDevices({ familyId: fa.familyId, payload: { type: 'schedule:sync', familyId: fa.familyId } });
+      void triggerTaskReminderCheck().catch(() => {});
+    }
     res.status(201).json(mapped);
   } catch (err) {
     next(err);
@@ -174,7 +180,10 @@ tasksRouter.patch('/tasks/:taskId', async (req, res, next) => {
     if (body.title !== undefined) push('title', body.title);
     if (body.description !== undefined) push('description', body.description);
     if (body.assignedTo !== undefined) push('assigned_to', body.assignedTo);
-    if (body.dueAt !== undefined) push('due_at', body.dueAt ? norm(body.dueAt) : null);
+    if (body.dueAt !== undefined) {
+      push('due_at', body.dueAt ? norm(body.dueAt) : null);
+      push('reminded_at', null);
+    }
     if (body.priority !== undefined) push('priority', body.priority);
     if (body.status !== undefined) {
       push('status', body.status);
@@ -188,6 +197,10 @@ tasksRouter.patch('/tasks/:taskId', async (req, res, next) => {
        LEFT JOIN user_profiles p ON p.user_id = t.assigned_to WHERE t.id = ?`,
       [task.id]
     );
+    broadcastToPairedDevices({ familyId: Number(task.family_id), payload: { type: 'schedule:sync', familyId: Number(task.family_id) } });
+    if (body.dueAt !== undefined || body.status === 'TODO' || body.status === 'IN_PROGRESS') {
+      void triggerTaskReminderCheck().catch(() => {});
+    }
     res.json(mapTask((rows as Record<string, any>[])[0]));
   } catch (err) {
     next(err);

@@ -1341,6 +1341,9 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         }
         for (const ev of res.events) {
           handleSharedAlertEnvelope(ev);
+          if (typeof ev.eventId === 'number' && ev.type !== 'alert:sos') {
+            void ackDeviceEvent(ev.eventId);
+          }
         }
         scheduleNextPoll();
       };

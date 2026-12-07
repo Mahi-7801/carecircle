@@ -315,7 +315,7 @@ import java.util.Locale
 
 object ReminderNotifier {
   const val SOS_CHANNEL_ID = "cc_reminders_sos_alarm_v2"
-  const val URGENT_CHANNEL_ID = "cc_reminders_urgent_v2"
+  const val URGENT_CHANNEL_ID = "cc_reminders_urgent_v3"
   const val MESSAGE_CHANNEL_ID = "cc_reminders_messages_v2"
   const val VIBRATE_CHANNEL_ID = "cc_reminders_vibrate_v2"
   const val CALL_CHANNEL_ID = "cc_reminders_calls_v2"
@@ -394,6 +394,7 @@ object ReminderNotifier {
         vibrationPattern = longArrayOf(0L, 450L, 250L, 450L)
         setSound(soundUri, audioAttrs)
         lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setBypassDnd(true)
       }
       nm.createNotificationChannel(urgent)
     }
@@ -516,7 +517,14 @@ object ReminderNotifier {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(notificationIdFor(dedupeKey))
     } catch (_: Throwable) {}
-    if (dedupeKey.startsWith("sos:") || dedupeKey.startsWith("call:")) {
+    if (
+      dedupeKey.startsWith("sos:") ||
+      dedupeKey.startsWith("call:") ||
+      dedupeKey.startsWith("med:") ||
+      dedupeKey.startsWith("appt:") ||
+      dedupeKey.startsWith("notice:") ||
+      dedupeKey.startsWith("task:")
+    ) {
       stopUrgentAlarmAudio()
     }
   }
@@ -572,7 +580,7 @@ object ReminderNotifier {
           "message" -> AudioAttributes.USAGE_NOTIFICATION
           else -> AudioAttributes.USAGE_ALARM
         }
-        val shouldLoop = (channelKind == "sos" || channelKind == "call")
+        val shouldLoop = (channelKind == "sos" || channelKind == "call" || channelKind == "urgent")
         val mp = MediaPlayer().apply {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             setAudioAttributes(
@@ -598,6 +606,7 @@ object ReminderNotifier {
         val durationMs = when (channelKind) {
           "call" -> 20_000L
           "sos" -> 15_000L
+          "urgent" -> 10_000L
           else -> 6_000L
         }
         val stopTask = Runnable { stopUrgentAlarmAudio() }
@@ -684,7 +693,7 @@ object ReminderNotifier {
 
       if (pi != null) builder.setContentIntent(pi)
       val notif = builder.build()
-      if (!vibrateOnly && channelKind == "sos") {
+      if (!vibrateOnly && (channelKind == "sos" || channelKind == "urgent")) {
         notif.flags = notif.flags or Notification.FLAG_INSISTENT
       }
       nm.notify(notificationIdFor(dedupeKey), notif)
@@ -713,7 +722,7 @@ object ReminderNotifier {
     try {
       val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
       val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CareCircle:ReminderVoice")
-      wl.acquire(14_000L)
+      wl.acquire(18_000L)
     } catch (_: Throwable) {}
   }
 
@@ -819,7 +828,7 @@ object ReminderAlarmScheduler {
       for (i in 0 until minOf(items.length(), 45)) {
         val obj = items.optJSONObject(i) ?: continue
         val triggerAt = obj.optLong("triggerAtUtcMs", 0L)
-        if (triggerAt <= nowMs - 15_000L) continue
+        if (triggerAt <= nowMs - 120_000L) continue
         val fireAt = maxOf(triggerAt, nowMs + 500L)
         val dedupeKey = obj.optString("dedupeKey", "item-$i")
         val title = obj.optString("title", "CareCircle Reminder")
@@ -834,6 +843,7 @@ object ReminderAlarmScheduler {
           putExtra("body", body)
           putExtra("spokenText", spoken)
           putExtra("channelKind", "urgent")
+          putExtra("forceSpeak", true)
           if (payloadObj != null) putExtra("payloadJson", payloadObj.toString())
         }
         val pi = PendingIntent.getBroadcast(appCtx, reqCode, intent, pendingFlags(PendingIntent.FLAG_UPDATE_CURRENT))
@@ -901,7 +911,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
           channelKind = channelKind
         )
         try {
-          Thread.sleep(3_200L)
+          Thread.sleep(5_500L)
         } catch (_: InterruptedException) {}
       } catch (_: Throwable) {
       } finally {
@@ -1039,7 +1049,7 @@ class ReminderWatchdogReceiver : BroadcastReceiver() {
         val now = System.currentTimeMillis()
         if (!ReminderStorage.isServiceRecentlyAlive(appCtx, 12_000L) || (now - ReminderPoller.lastPollSuccessMs) > 12_000L) {
           val outcome = ReminderPoller.pollDueEvents(appCtx, timeoutMs = 4_500)
-          if (now - ReminderPoller.lastUpcomingSyncMs >= 90_000L && ReminderStorage.isEnabled(appCtx)) {
+          if (now - ReminderPoller.lastUpcomingSyncMs >= 45_000L && ReminderStorage.isEnabled(appCtx)) {
             ReminderPoller.refreshUpcomingSchedules(appCtx, timeoutMs = 4_000)
           }
           if (!BackgroundReminderService.isRunning && ReminderStorage.isEnabled(appCtx)) {
@@ -1047,7 +1057,7 @@ class ReminderWatchdogReceiver : BroadcastReceiver() {
           }
           if (outcome.hasUrgentAlert) {
             val elapsed = System.currentTimeMillis() - startedAt
-            val holdMs = (6_500L - elapsed).coerceIn(0L, 2_800L)
+            val holdMs = (6_500L - elapsed).coerceIn(0L, 4_800L)
             if (holdMs > 0L) {
               try {
                 Thread.sleep(holdMs)
@@ -1128,7 +1138,7 @@ class ReminderJobService : JobService() {
         }
         if (outcome.hasUrgentAlert) {
           val elapsed = System.currentTimeMillis() - startedAt
-          val holdMs = (6_500L - elapsed).coerceIn(0L, 2_800L)
+          val holdMs = (6_500L - elapsed).coerceIn(0L, 4_800L)
           if (holdMs > 0L) {
             try {
               Thread.sleep(holdMs)
@@ -1165,6 +1175,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
 
 data class PollOutcome(
   val ok: Boolean,
@@ -1182,6 +1193,36 @@ object ReminderPoller {
 
   @Volatile
   var lastUpcomingSyncMs: Long = 0L
+
+  private val ackExecutor = Executors.newSingleThreadExecutor()
+
+  private fun ackEventAsync(context: Context, eventId: Long) {
+    if (eventId <= 0L) return
+    val appCtx = context.applicationContext
+    ackExecutor.execute {
+      var conn: HttpURLConnection? = null
+      try {
+        val base = ReminderStorage.getApiBase(appCtx)
+        val token = ReminderStorage.getDeviceToken(appCtx)
+        if (base.isBlank() || token.isBlank()) return@execute
+        conn = (URL("$base/devices/reminders/ack").openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          connectTimeout = 4_000
+          readTimeout = 4_000
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("X-Device-Token", token)
+        }
+        conn.outputStream.use { os ->
+          os.write("{\"eventId\":$eventId}".toByteArray(Charsets.UTF_8))
+        }
+        conn.responseCode
+      } catch (_: Throwable) {
+      } finally {
+        conn?.disconnect()
+      }
+    }
+  }
 
   private fun fetchJson(context: Context, path: String, timeoutMs: Int = 7_000): Pair<Int, String?> {
     val appCtx = context.applicationContext
@@ -1255,6 +1296,7 @@ object ReminderPoller {
     var hasUrgentAlert = false
     for (i in 0 until events.length()) {
       val ev = events.optJSONObject(i) ?: continue
+      val evId = ev.optLong("eventId", 0L)
       val type = ev.optString("type", "")
       when (type) {
         "alert:medicine" -> {
@@ -1263,14 +1305,16 @@ object ReminderPoller {
           if (occId <= 0L) continue
           val medName = rem.optString("medicineName", "Medicine")
           val dosage = rem.optString("dosage", "")
+          val instructions = rem.optString("instructions", "").trim()
           val timeLabel = rem.optString("timeLabel", "")
           val senior = rem.optString("seniorName", "")
           val seniorPart = if (senior.isNotBlank()) " for $senior" else ""
           val dosagePart = if (dosage.isNotBlank()) ", $dosage" else ""
-          val spoken = "Medicine reminder$seniorPart. Time for $medName$dosagePart."
+          val instrPart = if (instructions.isNotBlank()) " $instructions" else ""
+          val spoken = "Medicine reminder$seniorPart. Time for $medName$dosagePart.$instrPart"
           val body = listOf(dosage, timeLabel, senior).filter { it.isNotBlank() }.joinToString(" · ")
           hasUrgentAlert = true
-          ReminderNotifier.showAndSpeak(appCtx, "med:$occId", "Medicine Time · $medName", body, spoken, ev.toString())
+          ReminderNotifier.showAndSpeak(appCtx, "med:$occId", "Medicine Time · $medName", body, spoken, ev.toString(), forceSpeak = true, channelKind = "urgent")
         }
         "alert:appointment" -> {
           val appt = ev.optJSONObject("appointment") ?: continue
@@ -1287,7 +1331,7 @@ object ReminderPoller {
           }
           val body = listOf(timeLabel, hospital, reason).filter { it.isNotBlank() }.joinToString(" · ")
           hasUrgentAlert = true
-          ReminderNotifier.showAndSpeak(appCtx, "appt:$apptId:$kind", "Doctor Appointment · $docName", body, spoken, ev.toString())
+          ReminderNotifier.showAndSpeak(appCtx, "appt:$apptId:$kind", "Doctor Appointment · $docName", body, spoken, ev.toString(), forceSpeak = true, channelKind = "urgent")
         }
         "alert:sos" -> {
           val sev = ev.optJSONObject("event") ?: continue
@@ -1383,7 +1427,7 @@ object ReminderPoller {
           val seniorBit = if (seniorName.isNotBlank()) " for $seniorName" else ""
           val spoken = "Update from $actorName. $medName$seniorBit was $outcomeWord."
           val body = "$medName$seniorBit · $outcomeWord"
-          ReminderNotifier.showAndSpeak(appCtx, "handled:$alertId:$medStatus", "Update · $actorName", body, spoken, ev.toString())
+          ReminderNotifier.showAndSpeak(appCtx, "handled:$alertId:$medStatus", "Update · $actorName", body, spoken, ev.toString(), forceSpeak = true)
         }
         "call:invite" -> {
           val call = ev.optJSONObject("call") ?: continue
@@ -1451,21 +1495,27 @@ object ReminderPoller {
         "alert:voice_notice" -> {
           val noticeKind = ev.optString("noticeKind", "NOTICE")
           val eventIdVal = ev.optLong("eventId", System.currentTimeMillis())
+          val taskIdVal = ev.optLong("taskId", 0L)
+          val dedupeKey = if (noticeKind == "TASK_DUE" && taskIdVal > 0L) "task:$taskIdVal" else "notice:$noticeKind:$eventIdVal"
           val nTitle = ev.optString("title", "CareCircle Alert")
           val nBody = ev.optString("body", "")
           val spoken = ev.optString("spokenText", nTitle)
           val isSafetyOrTask = (noticeKind == "CHECKIN_OVERDUE" || noticeKind == "TASK_DUE")
           if (isSafetyOrTask) hasUrgentAlert = true
+          val shouldForceSpeak = (noticeKind == "CHECKIN_OVERDUE" || noticeKind == "TASK_DUE" || noticeKind == "TASK_ASSIGNED" || noticeKind == "APPOINTMENT_CREATED")
           ReminderNotifier.showAndSpeak(
             appCtx,
-            "notice:$noticeKind:$eventIdVal",
+            dedupeKey,
             nTitle,
             nBody,
             spoken,
             ev.toString(),
-            forceSpeak = (noticeKind == "CHECKIN_OVERDUE")
+            forceSpeak = shouldForceSpeak
           )
         }
+      }
+      if (evId > 0L) {
+        ackEventAsync(appCtx, evId)
       }
     }
     return PollOutcome(ok = true, suggestedPollMs = serverPollMs, revoked = false, hasUrgentAlert = hasUrgentAlert)
@@ -1544,7 +1594,7 @@ class BackgroundReminderService : Service() {
   companion object {
     private const val SERVICE_NOTIF_ID = 9042
     private const val MAX_BACKOFF_INTERVAL_MS = 30_000L
-    private const val UPCOMING_SYNC_INTERVAL_MS = 90_000L
+    private const val UPCOMING_SYNC_INTERVAL_MS = 45_000L
 
     @Volatile
     var isRunning: Boolean = false

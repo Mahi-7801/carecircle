@@ -75,7 +75,6 @@ export default function SettingsScreen() {
           <Switch
             value={bgEnabled}
             onValueChange={(v) => {
-              if (!requireFeatureOrPrompt('backgroundReminders', t('plans.lockedBg'))) return;
               void setBgRemindersEnabled(v);
             }}
             trackColor={{ false: colors.borderStrong, true: colors.primaryLight }}
