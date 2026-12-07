@@ -51,6 +51,7 @@ export default function ProfileScreen() {
     openExactAlarmSettings,
     openBatterySettings,
     openAppNotificationSettings,
+    openFullScreenIntentSettings,
     openAutostartSettings,
   } = useBackgroundReminders();
   const [refreshing, setRefreshing] = useState(false);
@@ -389,6 +390,7 @@ export default function ProfileScreen() {
               androidHealth.notificationsEnabled &&
               androidHealth.exactAlarmAllowed &&
               androidHealth.batteryOptimizationIgnored &&
+              androidHealth.fullScreenIntentAllowed &&
               androidHealth.enabled &&
               androidHealth.hasToken,
           );
@@ -436,7 +438,7 @@ export default function ProfileScreen() {
                     {nativeSupported && bgEnabled && (
                       <T size="xs" color={colors.textMuted} style={{ marginTop: 3 }}>
                         {androidHealth
-                          ? `Service: ${androidHealth.serviceRunning ? 'Active (:reminders)' : 'Watchdog Idle'} · Token: ${androidHealth.hasToken ? 'Paired' : 'Missing'} · Poll: ${
+                          ? `Service: ${androidHealth.serviceRunning ? (androidHealth.wsConnected ? 'Live WS (:reminders)' : 'Active (:reminders)') : 'Watchdog Idle'} · Token: ${androidHealth.hasToken ? 'Paired' : 'Missing'} · Poll: ${
                               androidHealth.lastPollAtMs > 0
                                 ? `HTTP ${androidHealth.lastPollCode || 'ERR'}${androidHealth.lastPollError ? ` (${androidHealth.lastPollError})` : ''} (${Math.max(0, Math.round((Date.now() - androidHealth.lastPollAtMs) / 1000))}s ago)`
                                 : 'Pending'
@@ -492,6 +494,15 @@ export default function ProfileScreen() {
                       variant="outline"
                       icon="battery-charging-outline"
                       onPress={openBatterySettings}
+                    />
+                  )}
+                  {nativeSupported && bgEnabled && androidHealth && !androidHealth.fullScreenIntentAllowed && (
+                    <Button
+                      title={t('profile.allowLockscreenCalls')}
+                      size="sm"
+                      variant="outline"
+                      icon="call-outline"
+                      onPress={openFullScreenIntentSettings}
                     />
                   )}
                   {nativeSupported && bgEnabled && (

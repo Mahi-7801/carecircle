@@ -64,6 +64,8 @@ type NativeBackgroundReminderBridge = {
   syncUpcomingJson?: (upcomingJson: string) => void;
   markDelivered?: (dedupeKey: string) => void;
   cancelReminderNotification?: (dedupeKey: string) => void;
+  setAppForeground?: (isFg: boolean) => void;
+  consumePendingLaunchPayload?: () => Promise<string | null>;
   getStatus?: () => Promise<{
     supported: boolean;
     enabled: boolean;
@@ -72,6 +74,8 @@ type NativeBackgroundReminderBridge = {
     exactAlarmAllowed?: boolean;
     batteryOptimizationIgnored?: boolean;
     notificationsEnabled?: boolean;
+    fullScreenIntentAllowed?: boolean;
+    wsConnected?: boolean;
     lastEventId?: number;
     serviceRunning?: boolean;
     lastPollAtMs?: number;
@@ -82,6 +86,7 @@ type NativeBackgroundReminderBridge = {
   openExactAlarmSettings?: () => void;
   openBatterySettings?: () => void;
   openAppNotificationSettings?: () => void;
+  openFullScreenIntentSettings?: () => void;
   openAutostartSettings?: () => void;
 };
 
@@ -178,12 +183,14 @@ export type AndroidBgHealth = {
   hasToken: boolean;
   apiBase: string;
   serviceRunning: boolean;
+  wsConnected: boolean;
   lastPollAtMs: number;
   lastPollCode: number;
   lastPollError: string;
   exactAlarmAllowed: boolean;
   batteryOptimizationIgnored: boolean;
   notificationsEnabled: boolean;
+  fullScreenIntentAllowed: boolean;
 };
 
 export type BackgroundRemindersContextValue = {
@@ -202,6 +209,7 @@ export type BackgroundRemindersContextValue = {
   updateLastEventId: (eventId: number) => void;
   markNativeDelivered: (dedupeKey: string) => void;
   cancelNativeNotification: (dedupeKey: string) => void;
+  consumePendingLaunchPayload: () => Promise<Record<string, any> | null>;
   webNotificationPermission: string | null;
   requestWebNotificationPermission: () => Promise<string | null>;
   showWebOSNotification: (title: string, body: string, tag: string) => void;
@@ -217,6 +225,7 @@ export type BackgroundRemindersContextValue = {
   openExactAlarmSettings: () => void;
   openBatterySettings: () => void;
   openAppNotificationSettings: () => void;
+  openFullScreenIntentSettings: () => void;
   openAutostartSettings: () => void;
 };
 
@@ -317,18 +326,23 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
   const refreshAndroidHealth = useCallback(async () => {
     if (Platform.OS !== 'android' || !nativeReminderBridge?.getStatus) return;
     try {
+      if (AppState.currentState === 'active') {
+        try { nativeReminderBridge.setAppForeground?.(true); } catch { /* ignore */ }
+      }
       const s = await nativeReminderBridge.getStatus();
       setAndroidHealth({
         enabled: s.enabled ?? false,
         hasToken: s.hasToken ?? false,
         apiBase: s.apiBase ?? '',
         serviceRunning: s.serviceRunning ?? false,
+        wsConnected: s.wsConnected ?? false,
         lastPollAtMs: s.lastPollAtMs ?? 0,
         lastPollCode: s.lastPollCode ?? 0,
         lastPollError: s.lastPollError ?? '',
         exactAlarmAllowed: s.exactAlarmAllowed ?? true,
         batteryOptimizationIgnored: s.batteryOptimizationIgnored ?? true,
         notificationsEnabled: s.notificationsEnabled ?? true,
+        fullScreenIntentAllowed: s.fullScreenIntentAllowed ?? true,
       });
     } catch {
       /* ignore native status query errors */
@@ -658,6 +672,23 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     [bgEnabled, lang, patchUser, setSoundPrefs, status, syncNativeConfig, ttsEnabled, user?.id],
   );
 
+  // Sync Android app-foreground heartbeat so :reminders speaks when background/screen-off while open UI speaks when active
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !nativeReminderBridge?.setAppForeground) return;
+    try {
+      nativeReminderBridge.setAppForeground(AppState.currentState === 'active');
+    } catch { /* ignore */ }
+    const sub = AppState.addEventListener('change', (state) => {
+      try {
+        nativeReminderBridge.setAppForeground?.(state === 'active');
+      } catch { /* ignore */ }
+    });
+    return () => {
+      sub.remove();
+      try { nativeReminderBridge.setAppForeground?.(false); } catch { /* ignore */ }
+    };
+  }, []);
+
   // Re-sync native config or retry pairing whenever the app returns to foreground
   useEffect(() => {
     if (!ready || !bgEnabled) return;
@@ -688,6 +719,17 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       nativeReminderBridge?.cancelReminderNotification?.(dedupeKey);
     } catch {
       /* ignore */
+    }
+  }, []);
+
+  const consumePendingLaunchPayload = useCallback(async (): Promise<Record<string, any> | null> => {
+    if (Platform.OS !== 'android' || !nativeReminderBridge?.consumePendingLaunchPayload) return null;
+    try {
+      const raw = await nativeReminderBridge.consumePendingLaunchPayload();
+      if (!raw) return null;
+      return JSON.parse(raw) as Record<string, any>;
+    } catch {
+      return null;
     }
   }, []);
 
@@ -791,6 +833,10 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     try { nativeReminderBridge?.openAppNotificationSettings?.(); } catch { /* ignore */ }
   }, []);
 
+  const openFullScreenIntentSettings = useCallback(() => {
+    try { nativeReminderBridge?.openFullScreenIntentSettings?.(); } catch { /* ignore */ }
+  }, []);
+
   const openAutostartSettings = useCallback(() => {
     try { nativeReminderBridge?.openAutostartSettings?.(); } catch { /* ignore */ }
   }, []);
@@ -828,6 +874,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       updateLastEventId,
       markNativeDelivered,
       cancelNativeNotification,
+      consumePendingLaunchPayload,
       webNotificationPermission: webPerm,
       requestWebNotificationPermission,
       showWebOSNotification,
@@ -839,6 +886,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       openExactAlarmSettings,
       openBatterySettings,
       openAppNotificationSettings,
+      openFullScreenIntentSettings,
       openAutostartSettings,
     }),
     [
@@ -857,6 +905,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       updateLastEventId,
       markNativeDelivered,
       cancelNativeNotification,
+      consumePendingLaunchPayload,
       webPerm,
       requestWebNotificationPermission,
       showWebOSNotification,
@@ -868,6 +917,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       openExactAlarmSettings,
       openBatterySettings,
       openAppNotificationSettings,
+      openFullScreenIntentSettings,
       openAutostartSettings,
     ],
   );

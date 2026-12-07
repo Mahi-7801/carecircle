@@ -753,6 +753,7 @@ export function stopCallRingtone(): void {
 let speechSeq = 0;
 let speechDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let voiceEntitlementAllowed = true;
+let activeSpeechUrgent = false;
 let cachedVoiceLangs: string[] | null = null;
 let loadingVoicesPromise: Promise<string[]> | null = null;
 
@@ -816,12 +817,13 @@ function pickBestSpeechConfig(
 /** Sync whether spoken voice reminders are permitted by current plan/trial entitlement. */
 export function setVoiceEntitlementAllowed(allowed: boolean): void {
   voiceEntitlementAllowed = allowed;
-  if (!allowed) stopReminderSpeech();
+  if (!allowed && !activeSpeechUrgent) stopReminderSpeech();
 }
 
 /** Stop any active spoken reminder immediately. */
 export function stopReminderSpeech(): void {
   speechSeq++;
+  activeSpeechUrgent = false;
   if (speechDelayTimer) {
     clearTimeout(speechDelayTimer);
     speechDelayTimer = null;
@@ -861,12 +863,16 @@ export function speakReminder(
     if (seq !== speechSeq) return;
     await Promise.race([
       loadAvailableVoiceLangs(),
-      new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 450)),
+      new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 500)),
     ]);
     if (seq !== speechSeq || isVibrateOnlyActive()) return;
+    activeSpeechUrgent = Boolean(opts?.urgent);
     const { speakText, locale } = pickBestSpeechConfig(clean, lang, opts?.fallbackText);
     const speechVol = Math.max(0.05, Math.min(1.0, effectiveSoundScale(Boolean(opts?.urgent))));
     const restoreAlarm = () => {
+      if (seq === speechSeq) {
+        activeSpeechUrgent = false;
+      }
       if (shouldDuck && seq === speechSeq && sosAlarmActive) {
         setSosAlarmDucked(false);
       }

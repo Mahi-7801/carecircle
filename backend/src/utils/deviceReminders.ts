@@ -513,6 +513,11 @@ export async function pollDeviceReminderEvents(params: {
            AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 MINUTE)
          )
          OR (
+           e.event_type = 'call:invite'
+           AND cc.status = 'RINGING'
+           AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 2 MINUTE)
+         )
+         OR (
            e.event_type = 'alert:voice_notice'
            AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE)
          )

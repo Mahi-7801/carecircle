@@ -175,6 +175,7 @@ export default function HomeScreen() {
     openExactAlarmSettings,
     openBatterySettings,
     openAppNotificationSettings,
+    openFullScreenIntentSettings,
   } = useBackgroundReminders();
   const { sosBusy, triggerInstantSos, lastSosError } = usePowerSos();
   const { inbox, unreadChatCount, connected, subscribe } = useRealtime();
@@ -1525,6 +1526,7 @@ export default function HomeScreen() {
           !androidHealth.notificationsEnabled ||
           !androidHealth.exactAlarmAllowed ||
           !androidHealth.batteryOptimizationIgnored ||
+          !androidHealth.fullScreenIntentAllowed ||
           !androidHealth.enabled ||
           !androidHealth.hasToken ||
           Boolean(pairError)) && (
@@ -1579,6 +1581,15 @@ export default function HomeScreen() {
                   variant="outline"
                   icon="battery-charging-outline"
                   onPress={openBatterySettings}
+                />
+              )}
+              {androidHealth && !androidHealth.fullScreenIntentAllowed && (
+                <Button
+                  title={t('profile.allowLockscreenCalls')}
+                  size="sm"
+                  variant="outline"
+                  icon="call-outline"
+                  onPress={openFullScreenIntentSettings}
                 />
               )}
             </View>

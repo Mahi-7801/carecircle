@@ -622,10 +622,10 @@ async function sendNotification(params: {
         params.payload?.kind === 'CALL_INCOMING' ||
         params.payload?.type === 'call:invite';
       const channelId = vibrateOnly
-        ? 'cc_reminders_vibrate'
+        ? 'cc_reminders_vibrate_v2'
         : isCall
-          ? 'cc_reminders_calls'
-          : 'cc_reminders_urgent';
+          ? 'cc_reminders_calls_v3'
+          : 'cc_reminders_urgent_v4';
       const resp = await fetch('https://exp.host/--/api/v2/push/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },

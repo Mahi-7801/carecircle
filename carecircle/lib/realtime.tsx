@@ -285,6 +285,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
     updateLastEventId,
     markNativeDelivered,
     cancelNativeNotification,
+    consumePendingLaunchPayload,
     showWebOSNotification,
   } = useBackgroundReminders();
   const { ttsEnabled } = useEasyMode();
@@ -688,8 +689,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       }
       const shouldSpeak = Boolean(ttsRef.current || opts?.urgent);
       if (shouldSpeak) {
-        // Let opening alert chime ring briefly before TTS speaks so Android audio focus does not clip voice
-        const delayMs = opts?.playAlert ? 950 : opts?.playBell ? 220 : 80;
+        // Wait 1200ms after 0.90s alert.wav chime finishes so Android audio focus never clips dynamic TTS
+        const delayMs = opts?.playAlert ? 1200 : opts?.playBell ? 220 : 80;
         const speechOpts =
           opts?.fallbackText || opts?.urgent
             ? {
@@ -914,12 +915,19 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         }
         void playSound(evt.medicineStatus === 'CONFIRMED' ? 'confirm' : 'alert');
         clearHandledSpeechTimer();
-        if (ttsRef.current) {
+        if (ttsRef.current || fromOtherMember) {
           handledSpeechTimerRef.current = setTimeout(() => {
-            if (ttsRef.current && !isSosAlarmActive()) {
-              speakReminder(speechLine, langRef.current);
+            if ((ttsRef.current || fromOtherMember) && !isSosAlarmActive()) {
+              const enOutcome =
+                evt.medicineStatus === 'CONFIRMED'
+                  ? 'confirmed taken'
+                  : evt.medicineStatus === 'UNCONFIRMED'
+                    ? 'marked unconfirmed'
+                    : 'marked for follow-up';
+              const enHandled = `Update from ${evt.actorName}. ${evt.medicineName} for ${evt.seniorName ?? 'family member'} was ${enOutcome}.`;
+              speakReminder(speechLine, langRef.current, { urgent: true, fallbackText: enHandled });
             }
-          }, 420);
+          }, evt.medicineStatus === 'CONFIRMED' ? 650 : 1200);
         }
       }
 
@@ -1153,9 +1161,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       seenCallIdsRef.current.add(call.id);
       setIncomingCall(call);
       void startCallRingtone();
-      if (ttsRef.current) {
-        speakReminder(`${call.callerName} is calling`, langRef.current);
-      }
+      const enCall = `Incoming ${call.callType === 'VIDEO' ? 'video' : 'voice'} call from ${call.callerName}.`;
+      speakReminder(`${call.callerName} is calling`, langRef.current, { urgent: true, fallbackText: enCall });
       if (typeof document === 'undefined' || document.visibilityState !== 'visible') {
         const callKind = call.callType === 'VIDEO' ? 'Video Call' : 'Voice Call';
         showWebOSNotification(
@@ -1290,7 +1297,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
     };
   }, [upcomingItems, status, bgReady, bgEnabled, pairInfo?.token, handleSharedAlertEnvelope]);
 
-  // Listen to native Android BackgroundReminder module events when app comes to foreground
+  // Listen to native Android BackgroundReminder module events & pending notification-tap launch payloads
   useEffect(() => {
     if (Platform.OS !== 'android') return;
     const sub = DeviceEventEmitter.addListener('ccBackgroundReminderEvent', (data: Record<string, any>) => {
@@ -1303,8 +1310,22 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         }
       }
     });
-    return () => sub.remove();
-  }, [handleSharedAlertEnvelope]);
+    const checkPendingLaunch = () => {
+      void consumePendingLaunchPayload().then((payload) => {
+        if (payload) {
+          handleSharedAlertEnvelope(payload);
+        }
+      });
+    };
+    checkPendingLaunch();
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') checkPendingLaunch();
+    });
+    return () => {
+      sub.remove();
+      appSub.remove();
+    };
+  }, [consumePendingLaunchPayload, handleSharedAlertEnvelope]);
 
   useEffect(() => {
     if (status !== 'authed') {
@@ -1692,6 +1713,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
           connect();
         }
         void refreshInbox();
+        void refreshUpcoming();
       }
     });
 
