@@ -231,6 +231,7 @@ export async function pairDeviceReminderToken(params: {
        device_name = COALESCE(VALUES(device_name), device_name),
        expo_push_token = COALESCE(VALUES(expo_push_token), expo_push_token),
        enabled = VALUES(enabled),
+       last_event_id = VALUES(last_event_id),
        last_seen_at = UTC_TIMESTAMP()`,
     [
       params.userId,
@@ -486,7 +487,14 @@ export async function pollDeviceReminderEvents(params: {
      LEFT JOIN appointments appt ON appt.id = e.appointment_id
      LEFT JOIN emergency_events ee ON ee.id = e.emergency_id
      LEFT JOIN chat_calls cc ON cc.id = e.call_id
-     WHERE e.id > ?
+     WHERE (
+         e.id > ?
+         OR (
+           e.event_type = 'alert:sos'
+           AND ee.status = 'ACTIVE'
+           AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 10 MINUTE)
+         )
+       )
        AND ack.event_id IS NULL
        AND e.created_at >= DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 25 MINUTE)
        AND (${clauses.join(' OR ')})

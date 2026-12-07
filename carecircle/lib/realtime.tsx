@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image as ExpoImage } from 'expo-image';
 import { router } from 'expo-router';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, DeviceEventEmitter, Easing, Linking, Modal, Platform, Pressable, StyleSheet, View } from 'react-native';
+import { Animated, AppState, DeviceEventEmitter, Easing, Linking, Modal, Platform, Pressable, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { MedicineThumb } from '../components/MedicineMedia';
@@ -227,6 +227,14 @@ function buildVoiceNoticeSpeech(
       category: evt.category?.trim() || 'records',
     });
   }
+  if (evt.noticeKind === 'CHECKIN_OVERDUE') {
+    const pKey = evt.period === 'NIGHT' ? 'checkin.night' : evt.period === 'AFTERNOON' ? 'checkin.afternoon' : 'checkin.morning';
+    return t('notice.checkinOverdueVoice', {
+      member: evt.memberName?.trim() || actor,
+      period: t(pKey),
+      time: evt.timeLabel?.trim() || '',
+    });
+  }
   return evt.spokenText || evt.title;
 }
 
@@ -354,7 +362,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
     } catch {
       /* ignore */
     }
-    void AsyncStorage.setItem(SEEN_ALERTS_KEY, serialized).catch(() => {});
+    void AsyncStorage.setItem(SEEN_ALERTS_KEY, serialized).catch(() => { });
   }, []);
 
   useEffect(() => {
@@ -370,7 +378,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   useEffect(() => subscribeWebAudioUnlock(setWebAudioReady), []);
@@ -444,10 +452,10 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       const lngNum = ev?.longitude != null ? Number(ev.longitude) : null;
       const hasCoords = Boolean(
         ev?.locationShared &&
-          latNum != null &&
-          lngNum != null &&
-          Number.isFinite(latNum) &&
-          Number.isFinite(lngNum),
+        latNum != null &&
+        lngNum != null &&
+        Number.isFinite(latNum) &&
+        Number.isFinite(lngNum),
       );
       const locationAddress = ev?.locationAddress?.trim() || null;
       const baseMsg = ev?.message ?? `${sender} triggered an Emergency SOS alert!`;
@@ -524,10 +532,10 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       const lngNum = ev?.longitude != null ? Number(ev.longitude) : null;
       const hasCoords = Boolean(
         latNum != null &&
-          lngNum != null &&
-          Number.isFinite(latNum) &&
-          Number.isFinite(lngNum) &&
-          (Math.abs(latNum) >= 0.00001 || Math.abs(lngNum) >= 0.00001),
+        lngNum != null &&
+        Number.isFinite(latNum) &&
+        Number.isFinite(lngNum) &&
+        (Math.abs(latNum) >= 0.00001 || Math.abs(lngNum) >= 0.00001),
       );
       if (!hasCoords) return;
 
@@ -543,13 +551,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
           activeSos: (curr.activeSos ?? []).map((item) =>
             item.id === sosId
               ? {
-                  ...item,
-                  latitude: latNum,
-                  longitude: lngNum,
-                  locationShared: true,
-                  locationAddress: nextAddr ?? item.locationAddress ?? null,
-                  locationUpdatedAt: updatedAt,
-                }
+                ...item,
+                latitude: latNum,
+                longitude: lngNum,
+                locationShared: true,
+                locationAddress: nextAddr ?? item.locationAddress ?? null,
+                locationUpdatedAt: updatedAt,
+              }
               : item
           ),
         };
@@ -811,10 +819,14 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       if (Platform.OS === 'web' && (statusRef.current !== 'authed' || (typeof document !== 'undefined' && document.hidden))) {
         showWebOSNotification(evt.title, evt.body, dedupeKey);
       }
+      const isCheckInOverdue = evt.noticeKind === 'CHECKIN_OVERDUE';
       if (!isSosAlarmActive()) {
+        if (isCheckInOverdue) {
+          void playSound('alert');
+        }
         scheduleAlertVoice(spoken, {
           playBell: false,
-          repeat: evt.noticeKind === 'TASK_DUE',
+          repeat: evt.noticeKind === 'TASK_DUE' || isCheckInOverdue,
           fallbackText: evt.spokenText || evt.title,
         });
       }
@@ -822,7 +834,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         id: `vnotice-${Date.now()}`,
         title: evt.title,
         body: evt.body,
-        kind: 'message',
+        kind: isCheckInOverdue ? 'sos' : 'message',
         route: evt.route || '/(tabs)/home',
       });
     },
@@ -1025,13 +1037,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         setIncomingSos((curr) =>
           curr && curr.id === liveSos.id
             ? {
-                ...curr,
-                latitude: liveSos.latitude ?? curr.latitude ?? null,
-                longitude: liveSos.longitude ?? curr.longitude ?? null,
-                locationShared: Boolean(liveSos.locationShared || curr.locationShared),
-                locationAddress: liveSos.locationAddress ?? curr.locationAddress ?? null,
-                locationUpdatedAt: liveSos.locationUpdatedAt ?? curr.locationUpdatedAt ?? null,
-              }
+              ...curr,
+              latitude: liveSos.latitude ?? curr.latitude ?? null,
+              longitude: liveSos.longitude ?? curr.longitude ?? null,
+              locationShared: Boolean(liveSos.locationShared || curr.locationShared),
+              locationAddress: liveSos.locationAddress ?? curr.locationAddress ?? null,
+              locationUpdatedAt: liveSos.locationUpdatedAt ?? curr.locationUpdatedAt ?? null,
+            }
             : curr
         );
       } else {
@@ -1065,11 +1077,11 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       const bodyTxt = msg.body ?? '';
       const isHandledReport = Boolean(
         bodyTxt.startsWith('🩺 Alert Handled by') ||
-          bodyTxt.startsWith('🩺 Appointment Alert') ||
-          bodyTxt.startsWith('🕒 Upcoming Appointment') ||
-          bodyTxt.startsWith('📅 Appointment Scheduled') ||
-          bodyTxt.startsWith('💸 Care Expense Added') ||
-          bodyTxt.startsWith('📎 Medical Document Shared')
+        bodyTxt.startsWith('🩺 Appointment Alert') ||
+        bodyTxt.startsWith('🕒 Upcoming Appointment') ||
+        bodyTxt.startsWith('📅 Appointment Scheduled') ||
+        bodyTxt.startsWith('💸 Care Expense Added') ||
+        bodyTxt.startsWith('📎 Medical Document Shared')
       );
       if (isHandledReport) return;
 
@@ -1395,12 +1407,22 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         void refreshUpcoming();
       }, 150);
 
+      const appStateSub = AppState.addEventListener('change', (nextState) => {
+        if (nextState === 'active' && !closedByEffect) {
+          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+            connectDeviceWs();
+          }
+          void runPoll();
+        }
+      });
+
       const upcomingSyncTimer = setInterval(() => {
         void refreshUpcoming();
       }, 90_000);
 
       return () => {
         closedByEffect = true;
+        appStateSub.remove();
         clearTimeout(resetAuthedOnly);
         clearTimeout(kick);
         if (pollTimer) clearTimeout(pollTimer);
@@ -1630,6 +1652,15 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       void refreshUpcoming();
     }, 100);
 
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && !closedByEffect) {
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+          connect();
+        }
+        void refreshInbox();
+      }
+    });
+
     const poll = setInterval(() => {
       void refreshInbox();
     }, 12_000);
@@ -1640,6 +1671,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       closedByEffect = true;
+      appStateSub.remove();
       clearTimeout(kick);
       clearInterval(poll);
       clearInterval(scheduleRefreshPoll);

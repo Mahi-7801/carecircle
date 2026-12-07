@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router, useFocusEffect } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Linking, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Linking, Platform, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
 
 import { CareReportPdfModal } from '../../components/CareReportPdfModal';
 import { MedicineThumb } from '../../components/MedicineMedia';
@@ -165,7 +165,15 @@ export default function HomeScreen() {
   const currentUserId = user?.id ?? 0;
   const { family, familyId, families, selectFamily, loading: familyLoading } = useFamily();
   const { t } = useLang();
-  const { heartSafetyCompleted } = useBackgroundReminders();
+  const {
+    heartSafetyCompleted,
+    nativeSupported,
+    bgEnabled,
+    androidHealth,
+    openExactAlarmSettings,
+    openBatterySettings,
+    openAppNotificationSettings,
+  } = useBackgroundReminders();
   const { sosBusy, triggerInstantSos, lastSosError } = usePowerSos();
   const { inbox, unreadChatCount, connected, subscribe } = useRealtime();
   const { entitlement, openPlansModal, requireFeatureOrPrompt } = useBilling();
@@ -1507,6 +1515,57 @@ export default function HomeScreen() {
           </Card>
         </View>
       )}
+
+      {Platform.OS === 'android' &&
+        nativeSupported &&
+        bgEnabled &&
+        androidHealth &&
+        (!androidHealth.notificationsEnabled ||
+          !androidHealth.exactAlarmAllowed ||
+          !androidHealth.batteryOptimizationIgnored) && (
+          <Card style={{ marginBottom: spacing.md, borderColor: colors.warning, borderWidth: 1, backgroundColor: colors.warningLight }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+              <Ionicons name="shield-half-outline" size={20} color={colors.warningDark} />
+              <View style={{ flex: 1 }}>
+                <T bold size="sm" color={colors.warningDark}>
+                  {t('profile.androidProtectionTitle')}
+                </T>
+                <T size="xs" color={colors.warningDark} style={{ marginTop: 2 }}>
+                  {t('profile.androidProtectionWarn')}
+                </T>
+              </View>
+            </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: spacing.sm }}>
+              {!androidHealth.notificationsEnabled && (
+                <Button
+                  title={t('profile.allowNotifications')}
+                  size="sm"
+                  variant="outline"
+                  icon="notifications-outline"
+                  onPress={openAppNotificationSettings}
+                />
+              )}
+              {!androidHealth.exactAlarmAllowed && (
+                <Button
+                  title={t('profile.allowExactAlarms')}
+                  size="sm"
+                  variant="outline"
+                  icon="alarm-outline"
+                  onPress={openExactAlarmSettings}
+                />
+              )}
+              {!androidHealth.batteryOptimizationIgnored && (
+                <Button
+                  title={t('profile.allowBatteryUnrestricted')}
+                  size="sm"
+                  variant="outline"
+                  icon="battery-charging-outline"
+                  onPress={openBatterySettings}
+                />
+              )}
+            </View>
+          </Card>
+        )}
 
       {/* Alert dashboard — single grouped card instead of stacked multi-card walls */}
       {alertCount > 0 && (

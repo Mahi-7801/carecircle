@@ -635,6 +635,7 @@ deviceReminderPublicRouter.get('/devices/reminders/poll', async (req, res, next)
           ev?.type === 'alert:sos' ||
           ev?.type === 'alert:sos:location' ||
           ev?.type === 'alert:sos:updated' ||
+          (ev?.type === 'alert:voice_notice' && ev?.noticeKind === 'CHECKIN_OVERDUE') ||
           ev?.type === 'call:invite' ||
           ev?.type === 'call:status' ||
           ev?.type === 'chat:message'

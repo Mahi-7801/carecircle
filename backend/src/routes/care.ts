@@ -14,7 +14,7 @@ import { broadcastToFamily, broadcastToFamilyAndDoctors, broadcastToPairedDevice
 import { ensureDoctorLinkSchema, linkDoctorRecord } from '../utils/doctorLink.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
 import { formatTimeLabel, toUtcIso, tzCalendarParts, tzNowParts, utcDateTimeStr, zonedDateTimeToUtc } from '../utils/time.js';
-import { triggerAppointmentReminderCheck } from '../workers/index.js';
+import { triggerAppointmentReminderCheck, triggerOutboxSend } from '../workers/index.js';
 import { emitAppointmentChatAlert, emitInsertedChatMessages, insertSosChatMessagesInTx, type SosChatDelivery } from './chat.js';
 
 export const checkInsRouter = Router();
@@ -462,12 +462,14 @@ async function broadcastSosAndChat(
   if (emergencyEvent) {
     await publishReminderEvent({
       familyId,
+      excludeUserId: senderId,
       eventType: 'alert:sos',
       emergencyId,
       payload: { type: 'alert:sos', familyId, event: emergencyEvent },
     }).catch(() => { });
   }
   await emitInsertedChatMessages(familyId, senderId, chatDeliveries);
+  void triggerOutboxSend().catch(() => { });
   return emergencyEvent;
 }
 
@@ -789,6 +791,7 @@ emergencyRouter.post('/emergency/:eventId/location', async (req, res, next) => {
     const mapped = (await loadMappedEmergency(Number(ev.id)))!;
     await publishReminderEvent({
       familyId: Number(ev.family_id),
+      excludeUserId: r.userId,
       eventType: 'alert:sos:location',
       emergencyId: Number(ev.id),
       payload: { type: 'alert:sos:location', familyId: Number(ev.family_id), event: mapped },

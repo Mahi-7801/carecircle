@@ -2,7 +2,7 @@ import type mysql from 'mysql2/promise';
 import { pool } from '../config/db.js';
 import { env } from '../config/env.js';
 import { broadcastToFamily, broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
-import { mapCheckIn } from '../routes/care.js';
+import { ensureTodayCheckInsForFamily, mapCheckIn } from '../routes/care.js';
 import { emitAppointmentChatAlert } from '../routes/chat.js';
 import { expireDueSubscriptions } from '../utils/billing.js';
 import { ensureCareModuleSchema } from '../utils/careModuleSchema.js';
@@ -914,36 +914,118 @@ async function dueAppointmentReminderWorker(): Promise<void> {
 // ---------------------------------------------------------------------------
 // 4. Check-in monitor
 // ---------------------------------------------------------------------------
+let lastCheckInEnsureMs = 0;
+
 async function checkInMonitor(): Promise<void> {
-  const [rows] = await pool.execute(
+  const nowMs = Date.now();
+  if (nowMs - lastCheckInEnsureMs >= 5 * 60_000) {
+    lastCheckInEnsureMs = nowMs;
+    const [famRows] = await pool.execute(
+      `SELECT DISTINCT f.id
+       FROM families f
+       JOIN family_members fm ON fm.family_id = f.id AND fm.status = 'ACTIVE'
+       LIMIT 500`
+    ).catch(() => [[]] as unknown[]);
+    for (const f of famRows as Array<{ id: number }>) {
+      await ensureTodayCheckInsForFamily(Number(f.id)).catch(() => {});
+    }
+  }
+
+  // Quietly age out very old expected slots (> 2h overdue) so stale history doesn't spam
+  await pool.execute(
     `UPDATE check_ins SET status = 'OVERDUE'
-     WHERE status = 'EXPECTED' AND expected_at < UTC_TIMESTAMP()`
+     WHERE status = 'EXPECTED' AND expected_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR)`
+  ).catch(() => {});
+
+  const [dueRows] = await pool.execute(
+    `SELECT c.*, DATE_FORMAT(c.expected_at, '%Y-%m-%d %H:%i:%s') AS expected_at_str,
+            p.full_name, f.timezone AS family_tz
+     FROM check_ins c
+     JOIN families f ON f.id = c.family_id
+     JOIN family_members fm ON fm.family_id = c.family_id AND fm.user_id = c.user_id AND fm.status = 'ACTIVE'
+     LEFT JOIN user_profiles p ON p.user_id = c.user_id
+     WHERE c.status = 'EXPECTED'
+       AND c.expected_at < UTC_TIMESTAMP()
+       AND c.expected_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR)
+       AND c.expected_at >= DATE_SUB(fm.joined_at, INTERVAL 1 MINUTE)
+     ORDER BY c.expected_at ASC
+     LIMIT 80`
   );
-  const overdue = Number((rows as { affectedRows: number }).affectedRows ?? 0);
-  if (overdue > 0) {
-    const [notify] = await pool.execute(
-      `INSERT INTO notification_outbox (family_id, kind, title, body, payload_json, idempotency_key)
-       SELECT family_id, 'CHECKIN_OVERDUE', 'Daily check-in overdue',
-              'A family member has not completed their daily check-in yet.', NULL,
-              CONCAT('checkin-overdue:', id)
-       FROM check_ins
-       WHERE status = 'OVERDUE' AND expected_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)`
+
+  let alerted = 0;
+  for (const r of dueRows as Record<string, any>[]) {
+    const checkInId = Number(r.id);
+    const [upd] = await pool.execute(
+      `UPDATE check_ins SET status = 'OVERDUE' WHERE id = ? AND status = 'EXPECTED'`,
+      [checkInId]
     );
-    const [overdueRows] = await pool.execute(
-      `SELECT c.*, p.full_name FROM check_ins c
-       LEFT JOIN user_profiles p ON p.user_id = c.user_id
-       WHERE c.status = 'OVERDUE' AND c.expected_at >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 5 MINUTE)`
-    );
-    for (const r of overdueRows as Record<string, any>[]) {
-      void broadcastToFamily(Number(r.family_id), {
-        type: 'checkin:updated',
-        familyId: Number(r.family_id),
-        checkIn: mapCheckIn(r),
-      }).catch(() => { });
+    if (Number((upd as { affectedRows: number }).affectedRows ?? 0) !== 1) continue;
+
+    alerted++;
+    const familyId = Number(r.family_id);
+    const memberUserId = Number(r.user_id);
+    const memberName = String(r.full_name ?? 'Family member');
+    const periodRaw = String(r.period ?? 'MORNING');
+    const periodWord =
+      periodRaw === 'NIGHT' ? 'Night' : periodRaw === 'AFTERNOON' ? 'Afternoon' : 'Morning';
+    const expectedStr = String(r.expected_at_str ?? '');
+    const familyTz = (r.family_tz as string | null) ?? 'Asia/Kolkata';
+    let timeLabel = periodWord;
+    if (expectedStr.length >= 19) {
+      const utcDate = new Date(`${expectedStr.replace(' ', 'T')}Z`);
+      if (!Number.isNaN(utcDate.getTime())) {
+        const localParts = tzCalendarParts(utcDate, familyTz);
+        const pad2 = (n: number) => String(n).padStart(2, '0');
+        timeLabel = formatTimeLabel(`${pad2(localParts.hour)}:${pad2(localParts.minute)}:00`);
+      }
     }
-    if (Number((notify as { affectedRows: number }).affectedRows ?? 0) > 0) {
-      console.log(`[checkInMonitor] ${overdue} check-in(s) marked OVERDUE`);
-    }
+
+    const title = `${memberName} did not tap "I'm Fine"`;
+    const body = `${memberName} missed ${periodWord} check-in (${timeLabel}). Please check on ${memberName}.`;
+    const spokenText = `Attention! ${memberName} has not clicked I am fine for ${periodWord} check-in at ${timeLabel}. Please check on ${memberName} immediately.`;
+
+    await pool.execute(
+      `INSERT IGNORE INTO notification_outbox (family_id, kind, title, body, payload_json, idempotency_key)
+       VALUES (?, 'CHECKIN_OVERDUE', ?, ?, ?, ?)`,
+      [
+        familyId,
+        title,
+        body,
+        JSON.stringify({ checkInId, excludeUserId: memberUserId, memberName, period: periodRaw }),
+        `checkin-overdue:${checkInId}`,
+      ]
+    ).catch(() => {});
+
+    const updatedRow = { ...r, status: 'OVERDUE' };
+    void broadcastToFamily(familyId, {
+      type: 'checkin:updated',
+      familyId,
+      checkIn: mapCheckIn(updatedRow),
+    }).catch(() => {});
+
+    await publishReminderEvent({
+      familyId,
+      excludeUserId: memberUserId,
+      eventType: 'alert:voice_notice',
+      payload: {
+        type: 'alert:voice_notice',
+        familyId,
+        noticeKind: 'CHECKIN_OVERDUE',
+        title,
+        body,
+        spokenText,
+        actorName: memberName,
+        memberName,
+        period: periodRaw,
+        timeLabel,
+        route: '/checkin',
+      },
+    }).catch(() => {});
+  }
+
+  if (alerted > 0) {
+    console.log(`[checkInMonitor] ${alerted} check-in(s) marked OVERDUE and family members alerted`);
+    void triggerOutboxSend().catch(() => {});
   }
 }
 

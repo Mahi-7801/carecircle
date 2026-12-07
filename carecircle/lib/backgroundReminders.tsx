@@ -69,8 +69,14 @@ type NativeBackgroundReminderBridge = {
     enabled: boolean;
     hasToken: boolean;
     exactAlarmAllowed?: boolean;
+    batteryOptimizationIgnored?: boolean;
+    notificationsEnabled?: boolean;
     lastEventId?: number;
+    serviceRunning?: boolean;
   }>;
+  openExactAlarmSettings?: () => void;
+  openBatterySettings?: () => void;
+  openAppNotificationSettings?: () => void;
 };
 
 const nativeReminderBridge =
@@ -161,6 +167,12 @@ export type PollEventsResponse = {
   events: Record<string, any>[];
 };
 
+export type AndroidBgHealth = {
+  exactAlarmAllowed: boolean;
+  batteryOptimizationIgnored: boolean;
+  notificationsEnabled: boolean;
+};
+
 export type BackgroundRemindersContextValue = {
   nativeSupported: boolean;
   ready: boolean;
@@ -184,6 +196,11 @@ export type BackgroundRemindersContextValue = {
     soundVolume: number;
     markAnswered?: boolean;
   }) => Promise<void>;
+  androidHealth: AndroidBgHealth | null;
+  refreshAndroidHealth: () => Promise<void>;
+  openExactAlarmSettings: () => void;
+  openBatterySettings: () => void;
+  openAppNotificationSettings: () => void;
 };
 
 const BackgroundRemindersContext = createContext<BackgroundRemindersContextValue | null>(null);
@@ -202,6 +219,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
   const [pairInfo, setPairInfo] = useState<DevicePairInfo | null>(null);
   const [upcomingItems, setUpcomingItems] = useState<DeviceUpcomingScheduleItem[]>([]);
   const [localAnswered, setLocalAnswered] = useState<{ userId: number; answered: boolean } | null>(null);
+  const [androidHealth, setAndroidHealth] = useState<AndroidBgHealth | null>(null);
   const [webPerm, setWebPerm] = useState<string | null>(() => {
     if (Platform.OS === 'web' && typeof Notification !== 'undefined') {
       return Notification.permission;
@@ -358,17 +376,6 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     if (!ready) return;
     void syncNativeConfig(pairInfo, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume);
   }, [ready, pairInfo, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume, syncNativeConfig]);
-
-  // Ask Android 13+ notification runtime permission cleanly when user has background reminders active
-  useEffect(() => {
-    if (Platform.OS !== 'android' || !bgEnabled || status !== 'authed' || androidNotifAskedRef.current) return;
-    if (typeof Platform.Version === 'number' && Platform.Version < 33) return;
-    androidNotifAskedRef.current = true;
-    const perm = (PermissionsAndroid.PERMISSIONS as Record<string, string>).POST_NOTIFICATIONS;
-    if (perm) {
-      void PermissionsAndroid.request(perm as never).catch(() => {});
-    }
-  }, [bgEnabled, status]);
 
   const refreshUpcoming = useCallback(async (): Promise<DeviceUpcomingScheduleItem[]> => {
     const token = pairInfoRef.current?.token;
@@ -589,16 +596,17 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     [bgEnabled, lang, patchUser, setSoundPrefs, status, syncNativeConfig, ttsEnabled, user?.id],
   );
 
-  // Sync upcoming schedules whenever the app returns to foreground while paired
+  // Re-sync native config and upcoming schedules whenever the app returns to foreground while paired
   useEffect(() => {
     if (!ready || !bgEnabled || !pairInfo?.token) return;
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
+        void syncNativeConfig(pairInfoRef.current, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume);
         void refreshUpcoming();
       }
     });
     return () => sub.remove();
-  }, [ready, bgEnabled, pairInfo?.token, refreshUpcoming]);
+  }, [ready, bgEnabled, pairInfo?.token, heartSafeMode, lang, soundVolume, ttsEnabled, syncNativeConfig, refreshUpcoming]);
 
   const markNativeDelivered = useCallback((dedupeKey: string) => {
     try {
@@ -659,6 +667,77 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     heartCheckChecked &&
     !heartSafetyCompleted;
 
+  // Ask Android 13+ notification runtime permission cleanly AFTER onboarding dialogs so Android never drops it,
+  // then immediately re-sync the native ForegroundService/Alarm Watchdog so channels and notifications become active.
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !bgEnabled || status !== 'authed' || !heartSafetyCompleted) return;
+    if (typeof Platform.Version === 'number' && Platform.Version < 33) return;
+    const perm = (PermissionsAndroid.PERMISSIONS as Record<string, string>).POST_NOTIFICATIONS;
+    if (!perm) return;
+
+    let cancelled = false;
+    const requestAndSync = async () => {
+      try {
+        const already = await PermissionsAndroid.check(perm as never).catch(() => false);
+        if (already) {
+          androidNotifAskedRef.current = true;
+          return;
+        }
+        if (androidNotifAskedRef.current) return;
+        androidNotifAskedRef.current = true;
+        const result = await PermissionsAndroid.request(perm as never);
+        if (!cancelled && result === PermissionsAndroid.RESULTS.GRANTED) {
+          await syncNativeConfig(pairInfoRef.current, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume);
+        }
+      } catch {
+        /* ignore permission check failures */
+      }
+    };
+
+    const timer = setTimeout(() => {
+      void requestAndSync();
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [bgEnabled, heartSafeMode, heartSafetyCompleted, lang, soundVolume, status, syncNativeConfig, ttsEnabled]);
+
+  const refreshAndroidHealth = useCallback(async () => {
+    if (Platform.OS !== 'android' || !nativeReminderBridge?.getStatus) return;
+    try {
+      const s = await nativeReminderBridge.getStatus();
+      setAndroidHealth({
+        exactAlarmAllowed: s.exactAlarmAllowed ?? true,
+        batteryOptimizationIgnored: s.batteryOptimizationIgnored ?? true,
+        notificationsEnabled: s.notificationsEnabled ?? true,
+      });
+    } catch {
+      /* ignore native status query errors */
+    }
+  }, []);
+
+  const openExactAlarmSettings = useCallback(() => {
+    try { nativeReminderBridge?.openExactAlarmSettings?.(); } catch { /* ignore */ }
+  }, []);
+
+  const openBatterySettings = useCallback(() => {
+    try { nativeReminderBridge?.openBatterySettings?.(); } catch { /* ignore */ }
+  }, []);
+
+  const openAppNotificationSettings = useCallback(() => {
+    try { nativeReminderBridge?.openAppNotificationSettings?.(); } catch { /* ignore */ }
+  }, []);
+
+  useEffect(() => {
+    if (!ready || Platform.OS !== 'android') return;
+    void refreshAndroidHealth();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void refreshAndroidHealth();
+    });
+    return () => sub.remove();
+  }, [ready, refreshAndroidHealth]);
+
   const value = useMemo<BackgroundRemindersContextValue>(
     () => ({
       nativeSupported,
@@ -679,6 +758,11 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       showWebOSNotification,
       heartSafetyCompleted,
       saveHeartSafetySettings,
+      androidHealth,
+      refreshAndroidHealth,
+      openExactAlarmSettings,
+      openBatterySettings,
+      openAppNotificationSettings,
     }),
     [
       nativeSupported,
@@ -699,6 +783,11 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       showWebOSNotification,
       heartSafetyCompleted,
       saveHeartSafetySettings,
+      androidHealth,
+      refreshAndroidHealth,
+      openExactAlarmSettings,
+      openBatterySettings,
+      openAppNotificationSettings,
     ],
   );
 

@@ -44,16 +44,25 @@ object ReminderStorage {
     soundVolume: Int
   ) {
     val safeVol = soundVolume.coerceIn(0, 100)
-    prefs(context).edit()
+    val p = prefs(context)
+    val prevToken = (p.getString(KEY_DEVICE_TOKEN, "") ?: "").trim()
+    val nextToken = (deviceToken ?: "").trim()
+    val tokenChanged = nextToken.isNotBlank() && nextToken != prevToken
+    val editor = p.edit()
       .putString(KEY_API_BASE, apiBase.trim().trimEnd('/'))
-      .putString(KEY_DEVICE_TOKEN, deviceToken ?: "")
+      .putString(KEY_DEVICE_TOKEN, nextToken)
       .putBoolean(KEY_ENABLED, enabled)
       .putBoolean(KEY_TTS_ENABLED, ttsEnabled)
       .putString(KEY_LANG, if (lang == "te") "te" else "en")
       .putString(KEY_FAMILY_NAME, familyName ?: "")
       .putBoolean(KEY_HEART_SAFE, heartSafeMode)
       .putInt(KEY_SOUND_VOLUME, safeVol)
-      .apply()
+    if (tokenChanged) {
+      // Clear stale cursor & dedupe cache when paired account/token rotates so new SOS alerts never skip.
+      editor.putLong(KEY_LAST_EVENT_ID, 0L)
+      editor.putString(KEY_DELIVERED, "[]")
+    }
+    editor.apply()
   }
 
   fun saveSoundSettings(context: Context, heartSafeMode: Boolean, soundVolume: Int) {
@@ -85,8 +94,8 @@ object ReminderStorage {
   fun isVibrateOnly(context: Context): Boolean = getSoundVolume(context) <= 0
 
   fun getLastEventId(context: Context): Long = prefs(context).getLong(KEY_LAST_EVENT_ID, 0L)
-  fun setLastEventId(context: Context, eventId: Long) {
-    if (eventId > getLastEventId(context)) {
+  fun setLastEventId(context: Context, eventId: Long, force: Boolean = false) {
+    if (force || eventId > getLastEventId(context)) {
       prefs(context).edit().putLong(KEY_LAST_EVENT_ID, eventId).apply()
     }
   }
@@ -154,8 +163,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -168,9 +181,11 @@ import android.speech.tts.TextToSpeech
 import java.util.Locale
 
 object ReminderNotifier {
-  const val URGENT_CHANNEL_ID = "cc_reminders_urgent"
-  const val VIBRATE_CHANNEL_ID = "cc_reminders_vibrate"
-  const val CALL_CHANNEL_ID = "cc_reminders_calls"
+  const val SOS_CHANNEL_ID = "cc_reminders_sos_alarm_v2"
+  const val URGENT_CHANNEL_ID = "cc_reminders_urgent_v2"
+  const val MESSAGE_CHANNEL_ID = "cc_reminders_messages_v2"
+  const val VIBRATE_CHANNEL_ID = "cc_reminders_vibrate_v2"
+  const val CALL_CHANNEL_ID = "cc_reminders_calls_v2"
   const val SERVICE_CHANNEL_ID = "cc_reminders_service"
   private val mainHandler = Handler(Looper.getMainLooper())
   private var ttsEngine: TextToSpeech? = null
@@ -178,6 +193,20 @@ object ReminderNotifier {
   private var pendingSpeechText: String? = null
   private var pendingSpeechLang: String = "en"
   private var pendingSpeechVol: Float = 1.0f
+  private var pendingUseAlarmStream: Boolean = false
+  private var alarmPlayer: MediaPlayer? = null
+  private var alarmStopRunnable: Runnable? = null
+
+  private fun rawSoundUri(context: Context, rawName: String, fallbackType: Int): Uri? {
+    try {
+      val resId = context.resources.getIdentifier(rawName, "raw", context.packageName)
+      if (resId != 0) {
+        return Uri.parse("android.resource://" + context.packageName + "/" + resId)
+      }
+    } catch (_: Throwable) {}
+    return RingtoneManager.getDefaultUri(fallbackType)
+      ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+  }
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -189,15 +218,35 @@ object ReminderNotifier {
         "CareCircle Background Reminders",
         NotificationManager.IMPORTANCE_LOW
       ).apply {
-        description = "Keeps medicine, call & message alerts active even when closed or logged out"
+        description = "Keeps medicine, call, SOS & message alerts active even when closed or logged out"
         setShowBadge(false)
       }
       nm.createNotificationChannel(svcChannel)
     }
 
+    if (nm.getNotificationChannel(SOS_CHANNEL_ID) == null) {
+      val sosUri = rawSoundUri(context, "cc_sos_alarm", RingtoneManager.TYPE_ALARM)
+      val sosAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ALARM)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+      val sosChannel = NotificationChannel(
+        SOS_CHANNEL_ID,
+        "CareCircle Emergency SOS Alerts",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Critical Emergency SOS siren & voice alerts even when closed or signed out"
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0L, 650L, 220L, 650L, 220L, 650L)
+        setSound(sosUri, sosAttrs)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setBypassDnd(true)
+      }
+      nm.createNotificationChannel(sosChannel)
+    }
+
     if (nm.getNotificationChannel(URGENT_CHANNEL_ID) == null) {
-      val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val soundUri = rawSoundUri(context, "cc_alert_tone", RingtoneManager.TYPE_ALARM)
       val audioAttrs = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ALARM)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -207,7 +256,7 @@ object ReminderNotifier {
         "CareCircle Urgent Medicine & Doctor Alerts",
         NotificationManager.IMPORTANCE_HIGH
       ).apply {
-        description = "Urgent voice & sound alerts for scheduled medicines, appointments, and SOS"
+        description = "Urgent voice & sound alerts for scheduled medicines, appointments, and check-ins"
         enableVibration(true)
         vibrationPattern = longArrayOf(0L, 450L, 250L, 450L)
         setSound(soundUri, audioAttrs)
@@ -217,8 +266,7 @@ object ReminderNotifier {
     }
 
     if (nm.getNotificationChannel(CALL_CHANNEL_ID) == null) {
-      val ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      val ringUri = rawSoundUri(context, "cc_call_ring", RingtoneManager.TYPE_RINGTONE)
       val ringAttrs = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -251,6 +299,26 @@ object ReminderNotifier {
       }
       nm.createNotificationChannel(vibChannel)
     }
+
+    if (nm.getNotificationChannel(MESSAGE_CHANNEL_ID) == null) {
+      val msgUri = rawSoundUri(context, "cc_msg_tone", RingtoneManager.TYPE_NOTIFICATION)
+      val msgAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+      val msgChannel = NotificationChannel(
+        MESSAGE_CHANNEL_ID,
+        "CareCircle Family Chat Messages",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Family chat notifications even when CareCircle is closed or signed out"
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0L, 220L, 120L, 220L)
+        setSound(msgUri, msgAttrs)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+      }
+      nm.createNotificationChannel(msgChannel)
+    }
   }
 
   fun notificationIdFor(dedupeKey: String): Int {
@@ -272,6 +340,14 @@ object ReminderNotifier {
 
     ensureChannels(appCtx)
     val vibrateOnly = ReminderStorage.isVibrateOnly(appCtx)
+    val volPct = ReminderStorage.getSoundVolume(appCtx)
+    val heartSafe = ReminderStorage.isHeartSafeMode(appCtx)
+    val scale = ((volPct / 100.0f) * if (heartSafe) 0.72f else 1.0f).coerceIn(0.05f, 1.0f)
+
+    if (channelKind == "sos" || channelKind == "call" || channelKind == "urgent") {
+      acquireBriefWakeLock(appCtx)
+    }
+
     postNotification(appCtx, dedupeKey, title, body, vibrateOnly, channelKind)
     pulseVibrate(appCtx, gentle = vibrateOnly)
 
@@ -279,12 +355,19 @@ object ReminderNotifier {
       BackgroundReminderModule.emitReminderEvent(payloadJson)
     }
 
+    if (!vibrateOnly) {
+      val audioVol = if (channelKind == "sos" || channelKind == "call") {
+        (scale * 0.65f).coerceIn(0.12f, 0.9f)
+      } else {
+        (scale * 0.85f).coerceIn(0.15f, 1.0f)
+      }
+      startUrgentAlarmAudio(appCtx, channelKind, audioVol)
+    }
+
     if (!vibrateOnly && (forceSpeak || ReminderStorage.isTtsEnabled(appCtx)) && spokenText.isNotBlank()) {
-      val volPct = ReminderStorage.getSoundVolume(appCtx)
-      val heartSafe = ReminderStorage.isHeartSafeMode(appCtx)
-      val scale = ((volPct / 100.0f) * if (heartSafe) 0.72f else 1.0f).coerceIn(0.05f, 1.0f)
       acquireBriefWakeLock(appCtx)
-      speakAloud(appCtx, spokenText, ReminderStorage.getLang(appCtx), scale)
+      val useAlarmStream = (channelKind == "sos" || channelKind == "urgent")
+      speakAloud(appCtx, spokenText, ReminderStorage.getLang(appCtx), scale, useAlarmStream)
     }
   }
 
@@ -293,6 +376,91 @@ object ReminderNotifier {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
       nm.cancel(notificationIdFor(dedupeKey))
     } catch (_: Throwable) {}
+    if (dedupeKey.startsWith("sos:") || dedupeKey.startsWith("call:")) {
+      stopUrgentAlarmAudio()
+    }
+  }
+
+  private fun stopUrgentAlarmAudio() {
+    mainHandler.post {
+      alarmStopRunnable?.let { mainHandler.removeCallbacks(it) }
+      alarmStopRunnable = null
+      alarmPlayer?.let { player ->
+        try {
+          if (player.isPlaying) player.stop()
+        } catch (_: Throwable) {}
+        try {
+          player.release()
+        } catch (_: Throwable) {}
+      }
+      alarmPlayer = null
+    }
+  }
+
+  private fun startUrgentAlarmAudio(context: Context, channelKind: String, volume: Float) {
+    mainHandler.post {
+      alarmStopRunnable?.let { mainHandler.removeCallbacks(it) }
+      alarmStopRunnable = null
+      alarmPlayer?.let { player ->
+        try {
+          if (player.isPlaying) player.stop()
+        } catch (_: Throwable) {}
+        try {
+          player.release()
+        } catch (_: Throwable) {}
+      }
+      alarmPlayer = null
+
+      val uri = when (channelKind) {
+        "call" -> rawSoundUri(context, "cc_call_ring", RingtoneManager.TYPE_RINGTONE)
+        "message" -> rawSoundUri(context, "cc_msg_tone", RingtoneManager.TYPE_NOTIFICATION)
+        "urgent" -> rawSoundUri(context, "cc_alert_tone", RingtoneManager.TYPE_ALARM)
+        else -> rawSoundUri(context, "cc_sos_alarm", RingtoneManager.TYPE_ALARM)
+          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+      } ?: return@post
+
+      try {
+        val usage = when (channelKind) {
+          "call" -> AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+          "message" -> AudioAttributes.USAGE_NOTIFICATION
+          else -> AudioAttributes.USAGE_ALARM
+        }
+        val shouldLoop = (channelKind == "sos" || channelKind == "call")
+        val mp = MediaPlayer().apply {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            setAudioAttributes(
+              AudioAttributes.Builder()
+                .setUsage(usage)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            )
+          }
+          setDataSource(context.applicationContext, uri)
+          isLooping = shouldLoop
+          if (!shouldLoop) {
+            setOnCompletionListener { player ->
+              try { player.release() } catch (_: Throwable) {}
+              if (alarmPlayer === player) alarmPlayer = null
+            }
+          }
+          prepare()
+          setVolume(volume, volume)
+          start()
+        }
+        alarmPlayer = mp
+        val durationMs = when (channelKind) {
+          "call" -> 20_000L
+          "sos" -> 15_000L
+          else -> 6_000L
+        }
+        val stopTask = Runnable { stopUrgentAlarmAudio() }
+        alarmStopRunnable = stopTask
+        mainHandler.postDelayed(stopTask, durationMs)
+      } catch (_: Throwable) {
+        alarmPlayer = null
+      }
+    }
   }
 
   private fun postNotification(
@@ -305,7 +473,10 @@ object ReminderNotifier {
   ) {
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+      val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        putExtra("ccNotifKey", dedupeKey)
+      }
       val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       } else {
@@ -317,15 +488,17 @@ object ReminderNotifier {
 
       val soundUri = when {
         vibrateOnly -> null
-        channelKind == "call" -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        else -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        channelKind == "sos" -> rawSoundUri(context, "cc_sos_alarm", RingtoneManager.TYPE_ALARM)
+        channelKind == "call" -> rawSoundUri(context, "cc_call_ring", RingtoneManager.TYPE_RINGTONE)
+        channelKind == "message" -> rawSoundUri(context, "cc_msg_tone", RingtoneManager.TYPE_NOTIFICATION)
+        else -> rawSoundUri(context, "cc_alert_tone", RingtoneManager.TYPE_ALARM)
       }
 
       val channelId = when {
         vibrateOnly -> VIBRATE_CHANNEL_ID
+        channelKind == "sos" -> SOS_CHANNEL_ID
         channelKind == "call" -> CALL_CHANNEL_ID
+        channelKind == "message" -> MESSAGE_CHANNEL_ID
         else -> URGENT_CHANNEL_ID
       }
 
@@ -333,7 +506,9 @@ object ReminderNotifier {
         Notification.Builder(context, channelId)
       } else {
         @Suppress("DEPRECATION")
-        val legacy = Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
+        val legacy = Notification.Builder(context).setPriority(
+          if (channelKind == "sos" || channelKind == "call") Notification.PRIORITY_MAX else Notification.PRIORITY_HIGH
+        )
         if (soundUri != null) {
           @Suppress("DEPRECATION")
           legacy.setSound(soundUri)
@@ -357,9 +532,17 @@ object ReminderNotifier {
         .setStyle(Notification.BigTextStyle().bigText(body))
         .setAutoCancel(true)
         .setCategory(category)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        builder.setVisibility(Notification.VISIBILITY_PUBLIC)
+      }
 
       if (pi != null) builder.setContentIntent(pi)
-      nm.notify(notificationIdFor(dedupeKey), builder.build())
+      val notif = builder.build()
+      if (!vibrateOnly && channelKind == "sos") {
+        // Repeat the channel's alarm WAV at Android OS level until the user opens or dismisses the alert.
+        notif.flags = notif.flags or Notification.FLAG_INSISTENT
+      }
+      nm.notify(notificationIdFor(dedupeKey), notif)
     } catch (_: Throwable) {}
   }
 
@@ -389,14 +572,21 @@ object ReminderNotifier {
     } catch (_: Throwable) {}
   }
 
-  private fun speakAloud(context: Context, text: String, lang: String, volumeScale: Float = 1.0f) {
+  private fun speakAloud(
+    context: Context,
+    text: String,
+    lang: String,
+    volumeScale: Float = 1.0f,
+    useAlarmStream: Boolean = false
+  ) {
     mainHandler.post {
       pendingSpeechText = text
       pendingSpeechLang = lang
       pendingSpeechVol = volumeScale
+      pendingUseAlarmStream = useAlarmStream
       val existing = ttsEngine
       if (existing != null && ttsReady) {
-        speakNow(existing, text, lang, volumeScale)
+        speakNow(existing, text, lang, volumeScale, useAlarmStream)
         return@post
       }
       if (existing == null) {
@@ -406,17 +596,23 @@ object ReminderNotifier {
             val pText = pendingSpeechText
             val pLang = pendingSpeechLang
             val pVol = pendingSpeechVol
+            val pAlarm = pendingUseAlarmStream
             if (!pText.isNullOrBlank()) {
-              ttsEngine?.let { speakNow(it, pText, pLang, pVol) }
+              ttsEngine?.let { speakNow(it, pText, pLang, pVol, pAlarm) }
             }
           }
         }
       }
     }
-    return true
   }
 
-  private fun speakNow(engine: TextToSpeech, text: String, lang: String, volumeScale: Float = 1.0f) {
+  private fun speakNow(
+    engine: TextToSpeech,
+    text: String,
+    lang: String,
+    volumeScale: Float = 1.0f,
+    useAlarmStream: Boolean = false
+  ) {
     try {
       val locale = if (lang == "te") Locale("te", "IN") else Locale("en", "IN")
       engine.language = locale
@@ -424,6 +620,9 @@ object ReminderNotifier {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         val params = Bundle().apply {
           putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volumeScale.coerceIn(0.05f, 1.0f))
+          if (useAlarmStream) {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_ALARM)
+          }
         }
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "cc-rem-" + System.currentTimeMillis())
       } else {
@@ -524,16 +723,46 @@ function buildAlarmReceiverKt(pkg) {
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import java.util.concurrent.Executors
 
 class ReminderAlarmReceiver : BroadcastReceiver() {
+  companion object {
+    private val executor = Executors.newSingleThreadExecutor()
+  }
+
   override fun onReceive(context: Context, intent: Intent) {
-    if (!ReminderStorage.isEnabled(context)) return
+    val appCtx = context.applicationContext
+    if (!ReminderStorage.isEnabled(appCtx)) return
     val dedupeKey = intent.getStringExtra("dedupeKey") ?: return
     val title = intent.getStringExtra("title") ?: "CareCircle Reminder"
     val body = intent.getStringExtra("body") ?: ""
     val spoken = intent.getStringExtra("spokenText") ?: body
     val payloadJson = intent.getStringExtra("payloadJson")
-    ReminderNotifier.showAndSpeak(context, dedupeKey, title, body, spoken, payloadJson)
+
+    val pending = goAsync()
+    executor.execute {
+      try {
+        ReminderNotifier.showAndSpeak(
+          appCtx,
+          dedupeKey,
+          title,
+          body,
+          spoken,
+          payloadJson,
+          forceSpeak = ReminderStorage.isTtsEnabled(appCtx),
+          channelKind = "urgent"
+        )
+        // Hold brief goAsync window so cold TextToSpeech + WAV playback do not freeze on a killed app.
+        try {
+          Thread.sleep(3_200L)
+        } catch (_: InterruptedException) {}
+      } catch (_: Throwable) {
+      } finally {
+        try {
+          pending.finish()
+        } catch (_: Throwable) {}
+      }
+    }
   }
 }
 `;
@@ -550,219 +779,231 @@ class ReminderBootReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val action = intent.action ?: return
     if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-    if (!ReminderStorage.isEnabled(context)) return
-    val cached = ReminderStorage.getUpcomingJson(context)
+    val appCtx = context.applicationContext
+    if (!ReminderStorage.isEnabled(appCtx)) return
+    val cached = ReminderStorage.getUpcomingJson(appCtx)
     if (cached.isNotBlank()) {
-      ReminderAlarmScheduler.syncFromUpcomingJson(context, cached)
+      ReminderAlarmScheduler.syncFromUpcomingJson(appCtx, cached)
     }
-    BackgroundReminderService.ensureStarted(context)
+    ReminderWatchdogScheduler.scheduleSoon(appCtx, 2_500L)
+    BackgroundReminderService.ensureStarted(appCtx)
   }
 }
 `;
 }
 
-function buildServiceKt(pkg) {
+function buildWatchdogSchedulerKt(pkg) {
   return `package ${pkg}.reminders
 
-import android.app.Notification
+import android.app.AlarmManager
 import android.app.PendingIntent
-import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
-import android.os.IBinder
+
+object ReminderWatchdogScheduler {
+  private const val WATCHDOG_REQ_CODE = 9043
+  const val WATCHDOG_INTERVAL_MS = 22_000L
+
+  fun scheduleSoon(context: Context, delayMs: Long = WATCHDOG_INTERVAL_MS) {
+    val appCtx = context.applicationContext
+    if (!ReminderStorage.isEnabled(appCtx)) {
+      cancel(appCtx)
+      return
+    }
+    try {
+      val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+      val intent = Intent(appCtx, ReminderWatchdogReceiver::class.java)
+      val pi = PendingIntent.getBroadcast(
+        appCtx,
+        WATCHDOG_REQ_CODE,
+        intent,
+        pendingFlags(PendingIntent.FLAG_UPDATE_CURRENT)
+      )
+      val fireAt = System.currentTimeMillis() + delayMs.coerceAtLeast(1_200L)
+      val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        if (canExact) {
+          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAt, pi)
+        } else {
+          am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAt, pi)
+        }
+      } else {
+        am.setExact(AlarmManager.RTC_WAKEUP, fireAt, pi)
+      }
+    } catch (_: Throwable) {}
+  }
+
+  fun cancel(context: Context) {
+    val appCtx = context.applicationContext
+    try {
+      val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+      val intent = Intent(appCtx, ReminderWatchdogReceiver::class.java)
+      val pi = PendingIntent.getBroadcast(
+        appCtx,
+        WATCHDOG_REQ_CODE,
+        intent,
+        pendingFlags(PendingIntent.FLAG_NO_CREATE)
+      )
+      if (pi != null) {
+        am.cancel(pi)
+        pi.cancel()
+      }
+    } catch (_: Throwable) {}
+  }
+
+  private fun pendingFlags(base: Int): Int {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      base or PendingIntent.FLAG_IMMUTABLE
+    } else base
+  }
+}
+`;
+}
+
+function buildWatchdogReceiverKt(pkg) {
+  return `package ${pkg}.reminders
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import java.util.concurrent.Executors
+
+class ReminderWatchdogReceiver : BroadcastReceiver() {
+  companion object {
+    private val executor = Executors.newSingleThreadExecutor()
+  }
+
+  override fun onReceive(context: Context, intent: Intent?) {
+    val appCtx = context.applicationContext
+    if (!ReminderStorage.isEnabled(appCtx)) {
+      ReminderWatchdogScheduler.cancel(appCtx)
+      return
+    }
+    ReminderWatchdogScheduler.scheduleSoon(appCtx, ReminderWatchdogScheduler.WATCHDOG_INTERVAL_MS)
+
+    val pending = goAsync()
+    val startedAt = System.currentTimeMillis()
+    executor.execute {
+      try {
+        val now = System.currentTimeMillis()
+        if (!BackgroundReminderService.isRunning || (now - ReminderPoller.lastPollSuccessMs) > 12_000L) {
+          val outcome = ReminderPoller.pollDueEvents(appCtx, timeoutMs = 4_500)
+          if (now - ReminderPoller.lastUpcomingSyncMs >= 90_000L && ReminderStorage.isEnabled(appCtx)) {
+            ReminderPoller.refreshUpcomingSchedules(appCtx, timeoutMs = 4_000)
+          }
+          if (!BackgroundReminderService.isRunning && ReminderStorage.isEnabled(appCtx)) {
+            BackgroundReminderService.ensureStarted(appCtx)
+          }
+          if (outcome.hasUrgentAlert) {
+            val elapsed = System.currentTimeMillis() - startedAt
+            val holdMs = (6_500L - elapsed).coerceIn(0L, 2_800L)
+            if (holdMs > 0L) {
+              try {
+                Thread.sleep(holdMs)
+              } catch (_: InterruptedException) {}
+            }
+          }
+        }
+      } catch (_: Throwable) {
+      } finally {
+        try {
+          pending.finish()
+        } catch (_: Throwable) {}
+      }
+    }
+  }
+}
+`;
+}
+
+function buildPollerKt(pkg) {
+  return `package ${pkg}.reminders
+
+import android.content.Context
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
-import java.util.concurrent.ThreadLocalRandom
 
-class BackgroundReminderService : Service() {
-  companion object {
-    private const val SERVICE_NOTIF_ID = 9042
-    private const val DEFAULT_POLL_INTERVAL_MS = 4_000L
-    private const val MIN_POLL_INTERVAL_MS = 3_000L
-    private const val MAX_BACKOFF_INTERVAL_MS = 30_000L
-    private const val UPCOMING_SYNC_INTERVAL_MS = 90_000L
+data class PollOutcome(
+  val ok: Boolean,
+  val suggestedPollMs: Long,
+  val revoked: Boolean,
+  val hasUrgentAlert: Boolean = false
+)
 
-    @Volatile
-    var isRunning: Boolean = false
-
-    fun ensureStarted(context: Context) {
-      val appCtx = context.applicationContext
-      if (!ReminderStorage.isEnabled(appCtx)) {
-        stopServiceCleanly(appCtx)
-        return
-      }
-      val intent = Intent(appCtx, BackgroundReminderService::class.java)
-      try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          appCtx.startForegroundService(intent)
-        } else {
-          appCtx.startService(intent)
-        }
-      } catch (_: Throwable) {}
-    }
-
-    fun stopServiceCleanly(context: Context) {
-      try {
-        context.applicationContext.stopService(Intent(context.applicationContext, BackgroundReminderService::class.java))
-      } catch (_: Throwable) {}
-    }
-  }
+object ReminderPoller {
+  const val DEFAULT_POLL_INTERVAL_MS = 4_000L
+  const val MIN_POLL_INTERVAL_MS = 3_000L
 
   @Volatile
-  private var active = false
-  private var workerThread: Thread? = null
-  private var lastUpcomingSyncMs = 0L
+  var lastPollSuccessMs: Long = 0L
+
   @Volatile
-  private var nextPollDelayMs = DEFAULT_POLL_INTERVAL_MS
-  @Volatile
-  private var failureStreak = 0
+  var lastUpcomingSyncMs: Long = 0L
 
-  override fun onBind(intent: Intent?): IBinder? = null
-
-  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (!ReminderStorage.isEnabled(this)) {
-      stopSelf()
-      return START_NOT_STICKY
-    }
-
-    ReminderNotifier.ensureChannels(this)
-    val notif = buildServiceNotification()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-    } else {
-      startForeground(SERVICE_NOTIF_ID, notif)
-    }
-    isRunning = true
-
-    if (!active) {
-      active = true
-      workerThread = Thread {
-        while (active && ReminderStorage.isEnabled(this)) {
-          val now = System.currentTimeMillis()
-          try {
-            val ok = pollDueEvents()
-            if (!ok) {
-              failureStreak = (failureStreak + 1).coerceAtMost(4)
-              val backoff = (DEFAULT_POLL_INTERVAL_MS shl failureStreak.coerceAtMost(3)).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
-              val jitter = ThreadLocalRandom.current().nextLong(200L, 1_500L)
-              nextPollDelayMs = (backoff + jitter).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
-            }
-            if (now - lastUpcomingSyncMs >= UPCOMING_SYNC_INTERVAL_MS) {
-              lastUpcomingSyncMs = now
-              refreshUpcomingSchedules()
-            }
-          } catch (_: Throwable) {
-            failureStreak = (failureStreak + 1).coerceAtMost(4)
-            nextPollDelayMs = (DEFAULT_POLL_INTERVAL_MS shl failureStreak.coerceAtMost(3)).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
-          }
-          try {
-            Thread.sleep(nextPollDelayMs)
-          } catch (_: InterruptedException) {
-            break
-          }
-        }
-        isRunning = false
-        stopSelf()
-      }.apply {
-        name = "CareCircleBgReminderPoll"
-        isDaemon = true
-        start()
-      }
-    }
-
-    return START_STICKY
-  }
-
-  override fun onDestroy() {
-    active = false
-    isRunning = false
-    workerThread?.interrupt()
-    workerThread = null
-    super.onDestroy()
-  }
-
-  private fun buildServiceNotification(): Notification {
-    val fam = ReminderStorage.getFamilyName(this)
-    val subtitle = if (fam.isNotBlank()) {
-      "Active for $fam · rings even while signed out"
-    } else {
-      "Medicine & doctor voice reminders active"
-    }
-    val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-    val pFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    } else {
-      PendingIntent.FLAG_UPDATE_CURRENT
-    }
-    val pi = launchIntent?.let { PendingIntent.getActivity(this, SERVICE_NOTIF_ID, it, pFlags) }
-
-    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      Notification.Builder(this, ReminderNotifier.SERVICE_CHANNEL_ID)
-    } else {
-      @Suppress("DEPRECATION")
-      Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
-    }
-    val iconRes = applicationInfo.icon
-    builder
-      .setSmallIcon(if (iconRes != 0) iconRes else android.R.drawable.ic_lock_idle_alarm)
-      .setContentTitle("CareCircle Reminders")
-      .setContentText(subtitle)
-      .setOngoing(true)
-    if (pi != null) builder.setContentIntent(pi)
-    return builder.build()
-  }
-
-  private fun fetchJson(path: String): Pair<Int, String?> {
-    val base = ReminderStorage.getApiBase(this)
-    val token = ReminderStorage.getDeviceToken(this)
+  private fun fetchJson(context: Context, path: String, timeoutMs: Int = 7_000): Pair<Int, String?> {
+    val appCtx = context.applicationContext
+    val base = ReminderStorage.getApiBase(appCtx)
+    val token = ReminderStorage.getDeviceToken(appCtx)
     if (base.isBlank() || token.isBlank()) return Pair(0, null)
     var conn: HttpURLConnection? = null
     return try {
       conn = (URL("$base$path").openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
-        connectTimeout = 7000
-        readTimeout = 7000
+        connectTimeout = timeoutMs
+        readTimeout = timeoutMs
         setRequestProperty("Accept", "application/json")
         setRequestProperty("X-Device-Token", token)
       }
       val code = conn.responseCode
       if (code == 401 || code == 403) {
-        ReminderStorage.disableOnRevoke(this)
-        active = false
+        ReminderStorage.disableOnRevoke(appCtx)
+        ReminderWatchdogScheduler.cancel(appCtx)
         return Pair(code, null)
       }
       if (code !in 200..299) return Pair(code, null)
       val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
       Pair(code, body)
+    } catch (_: Throwable) {
+      Pair(0, null)
     } finally {
       conn?.disconnect()
     }
   }
 
-  private fun pollDueEvents(): Boolean {
-    val afterId = ReminderStorage.getLastEventId(this)
-    val (code, raw) = fetchJson("/devices/reminders/poll?afterId=$afterId")
-    if (code !in 200..299 || raw.isNullOrBlank()) return false
-
-    failureStreak = 0
-    val json = JSONObject(raw)
-    val serverPollMs = json.optLong("pollIntervalMs", DEFAULT_POLL_INTERVAL_MS).coerceIn(MIN_POLL_INTERVAL_MS, 20_000L)
-    nextPollDelayMs = serverPollMs
-    val latestId = json.optLong("latestEventId", afterId)
-    if (latestId > afterId) ReminderStorage.setLastEventId(this, latestId)
-    if (json.has("soundVolume") || json.has("heartSafeMode")) {
-      val hSafe = json.optBoolean("heartSafeMode", ReminderStorage.isHeartSafeMode(this))
-      val sVol = if (json.has("soundVolume")) json.optInt("soundVolume", 100) else ReminderStorage.getSoundVolume(this)
-      ReminderStorage.saveSoundSettings(this, hSafe, sVol)
+  fun pollDueEvents(context: Context, timeoutMs: Int = 7_000): PollOutcome {
+    val appCtx = context.applicationContext
+    val afterId = ReminderStorage.getLastEventId(appCtx)
+    val (code, raw) = fetchJson(appCtx, "/devices/reminders/poll?afterId=$afterId", timeoutMs)
+    if (code == 401 || code == 403) {
+      return PollOutcome(ok = false, suggestedPollMs = DEFAULT_POLL_INTERVAL_MS, revoked = true)
+    }
+    if (code !in 200..299 || raw.isNullOrBlank()) {
+      return PollOutcome(ok = false, suggestedPollMs = DEFAULT_POLL_INTERVAL_MS, revoked = false)
     }
 
-    val events = json.optJSONArray("events") ?: return true
+    lastPollSuccessMs = System.currentTimeMillis()
+    val json = JSONObject(raw)
+    val serverPollMs = json.optLong("pollIntervalMs", DEFAULT_POLL_INTERVAL_MS).coerceIn(MIN_POLL_INTERVAL_MS, 20_000L)
+    val latestId = json.optLong("latestEventId", afterId)
+    if (latestId > afterId) {
+      ReminderStorage.setLastEventId(appCtx, latestId)
+    } else if (latestId > 0L && latestId < afterId) {
+      ReminderStorage.setLastEventId(appCtx, latestId, force = true)
+    }
+
+    if (json.has("soundVolume") || json.has("heartSafeMode")) {
+      val hSafe = json.optBoolean("heartSafeMode", ReminderStorage.isHeartSafeMode(appCtx))
+      val sVol = if (json.has("soundVolume")) json.optInt("soundVolume", 100) else ReminderStorage.getSoundVolume(appCtx)
+      ReminderStorage.saveSoundSettings(appCtx, hSafe, sVol)
+    }
+
+    val events = json.optJSONArray("events") ?: return PollOutcome(ok = true, suggestedPollMs = serverPollMs, revoked = false)
+    var hasUrgentAlert = false
     for (i in 0 until events.length()) {
       val ev = events.optJSONObject(i) ?: continue
       val type = ev.optString("type", "")
@@ -779,7 +1020,8 @@ class BackgroundReminderService : Service() {
           val dosagePart = if (dosage.isNotBlank()) ", $dosage" else ""
           val spoken = "Medicine reminder$seniorPart. Time for $medName$dosagePart."
           val body = listOf(dosage, timeLabel, senior).filter { it.isNotBlank() }.joinToString(" · ")
-          ReminderNotifier.showAndSpeak(this, "med:$occId", "Medicine Time · $medName", body, spoken, ev.toString())
+          hasUrgentAlert = true
+          ReminderNotifier.showAndSpeak(appCtx, "med:$occId", "Medicine Time · $medName", body, spoken, ev.toString())
         }
         "alert:appointment" -> {
           val appt = ev.optJSONObject("appointment") ?: continue
@@ -795,7 +1037,8 @@ class BackgroundReminderService : Service() {
             "Appointment alert for $timeLabel with $docName. Please call the doctor now. $reason"
           }
           val body = listOf(timeLabel, hospital, reason).filter { it.isNotBlank() }.joinToString(" · ")
-          ReminderNotifier.showAndSpeak(this, "appt:$apptId:$kind", "Doctor Appointment · $docName", body, spoken, ev.toString())
+          hasUrgentAlert = true
+          ReminderNotifier.showAndSpeak(appCtx, "appt:$apptId:$kind", "Doctor Appointment · $docName", body, spoken, ev.toString())
         }
         "alert:sos" -> {
           val sev = ev.optJSONObject("event") ?: continue
@@ -814,7 +1057,7 @@ class BackgroundReminderService : Service() {
             else -> ""
           }
           val spoken = buildSosLocationSpeech(
-            ReminderStorage.getLang(this),
+            ReminderStorage.getLang(appCtx),
             who,
             locAddr,
             hasCoords,
@@ -822,7 +1065,17 @@ class BackgroundReminderService : Service() {
             msg,
             isUpdate = false
           )
-          ReminderNotifier.showAndSpeak(this, "sos:$sid", "Emergency SOS · $who", "$msg$locNote", spoken, ev.toString(), forceSpeak = true)
+          hasUrgentAlert = true
+          ReminderNotifier.showAndSpeak(
+            appCtx,
+            "sos:$sid",
+            "Emergency SOS · $who",
+            "$msg$locNote",
+            spoken,
+            ev.toString(),
+            forceSpeak = true,
+            channelKind = "sos"
+          )
         }
         "alert:sos:location" -> {
           val sev = ev.optJSONObject("event") ?: continue
@@ -838,7 +1091,7 @@ class BackgroundReminderService : Service() {
           val coordsStr = String.format(Locale.US, "%.4f, %.4f", lat, lng)
           val placeKey = if (locAddr.isNotBlank()) locAddr else coordsStr
           val spoken = buildSosLocationSpeech(
-            ReminderStorage.getLang(this),
+            ReminderStorage.getLang(appCtx),
             who,
             locAddr,
             hasCoords = true,
@@ -847,28 +1100,28 @@ class BackgroundReminderService : Service() {
             isUpdate = true
           )
           val body = if (locAddr.isNotBlank()) "Live near $locAddr ($coordsStr)" else "Live GPS: $coordsStr"
-          ReminderNotifier.showAndSpeak(this, "sosloc:$sid:$placeKey", "Live SOS Location · $who", body, spoken, ev.toString(), forceSpeak = true)
+          ReminderNotifier.showAndSpeak(appCtx, "sosloc:$sid:$placeKey", "Live SOS Location · $who", body, spoken, ev.toString(), forceSpeak = true)
         }
         "alert:medicine:updated" -> {
           val occId = ev.optLong("occurrenceId", 0L)
-          if (occId > 0L) ReminderNotifier.cancelNotification(this, "med:$occId")
+          if (occId > 0L) ReminderNotifier.cancelNotification(appCtx, "med:$occId")
         }
         "alert:appointment:updated" -> {
           val apptId = ev.optLong("appointmentId", 0L)
           if (apptId > 0L) {
-            ReminderNotifier.cancelNotification(this, "appt:$apptId:DUE")
-            ReminderNotifier.cancelNotification(this, "appt:$apptId:UPCOMING")
+            ReminderNotifier.cancelNotification(appCtx, "appt:$apptId:DUE")
+            ReminderNotifier.cancelNotification(appCtx, "appt:$apptId:UPCOMING")
           }
         }
         "alert:sos:updated" -> {
           val sev = ev.optJSONObject("event")
           val sid = sev?.optLong("id", 0L) ?: 0L
-          if (sid > 0L) ReminderNotifier.cancelNotification(this, "sos:$sid")
+          if (sid > 0L) ReminderNotifier.cancelNotification(appCtx, "sos:$sid")
         }
         "alert:handled" -> {
           val alertId = ev.optLong("alertId", 0L)
           val occId = ev.optLong("occurrenceId", 0L)
-          if (occId > 0L) ReminderNotifier.cancelNotification(this, "med:$occId")
+          if (occId > 0L) ReminderNotifier.cancelNotification(appCtx, "med:$occId")
           val actorName = ev.optString("actorName", "Family member")
           val medName = ev.optString("medicineName", "Medicine")
           val seniorName = ev.optString("seniorName", "")
@@ -881,7 +1134,7 @@ class BackgroundReminderService : Service() {
           val seniorBit = if (seniorName.isNotBlank()) " for $seniorName" else ""
           val spoken = "Update from $actorName. $medName$seniorBit was $outcomeWord."
           val body = "$medName$seniorBit · $outcomeWord"
-          ReminderNotifier.showAndSpeak(this, "handled:$alertId:$medStatus", "Update · $actorName", body, spoken, ev.toString())
+          ReminderNotifier.showAndSpeak(appCtx, "handled:$alertId:$medStatus", "Update · $actorName", body, spoken, ev.toString())
         }
         "call:invite" -> {
           val call = ev.optJSONObject("call") ?: continue
@@ -892,8 +1145,9 @@ class BackgroundReminderService : Service() {
           val callType = call.optString("callType", "VIDEO")
           val kindLabel = if (callType == "VIDEO") "Video Call" else "Voice Call"
           val spoken = "Incoming $kindLabel from $callerName."
+          hasUrgentAlert = true
           ReminderNotifier.showAndSpeak(
-            this,
+            appCtx,
             "call:$callId",
             "Incoming $kindLabel · $callerName",
             "$callerName is calling you on CareCircle",
@@ -908,7 +1162,7 @@ class BackgroundReminderService : Service() {
           val callId = call?.optLong("id", 0L) ?: 0L
           val callStatus = call?.optString("status", "") ?: ""
           if (callId > 0L && callStatus != "RINGING") {
-            ReminderNotifier.cancelNotification(this, "call:$callId")
+            ReminderNotifier.cancelNotification(appCtx, "call:$callId")
             BackgroundReminderModule.emitReminderEvent(ev.toString())
           }
         }
@@ -935,7 +1189,7 @@ class BackgroundReminderService : Service() {
           }
           val spoken = "$senderName says: $preview"
           ReminderNotifier.showAndSpeak(
-            this,
+            appCtx,
             "chat:$msgId",
             "Message · $senderName",
             preview,
@@ -951,18 +1205,21 @@ class BackgroundReminderService : Service() {
           val nTitle = ev.optString("title", "CareCircle Alert")
           val nBody = ev.optString("body", "")
           val spoken = ev.optString("spokenText", nTitle)
+          val isSafetyOrTask = (noticeKind == "CHECKIN_OVERDUE" || noticeKind == "TASK_DUE")
+          if (isSafetyOrTask) hasUrgentAlert = true
           ReminderNotifier.showAndSpeak(
-            this,
+            appCtx,
             "notice:$noticeKind:$eventIdVal",
             nTitle,
             nBody,
             spoken,
-            ev.toString()
+            ev.toString(),
+            forceSpeak = (noticeKind == "CHECKIN_OVERDUE")
           )
         }
       }
     }
-    return true
+    return PollOutcome(ok = true, suggestedPollMs = serverPollMs, revoked = false, hasUrgentAlert = hasUrgentAlert)
   }
 
   private fun buildSosLocationSpeech(
@@ -1009,11 +1266,191 @@ class BackgroundReminderService : Service() {
     return "Emergency SOS from $who. $msg"
   }
 
-  private fun refreshUpcomingSchedules() {
-    val (_, raw) = fetchJson("/devices/reminders/upcoming")
+  fun refreshUpcomingSchedules(context: Context, timeoutMs: Int = 7_000) {
+    val appCtx = context.applicationContext
+    lastUpcomingSyncMs = System.currentTimeMillis()
+    val (_, raw) = fetchJson(appCtx, "/devices/reminders/upcoming", timeoutMs)
     if (raw.isNullOrBlank()) return
-    ReminderStorage.setUpcomingJson(this, raw)
-    ReminderAlarmScheduler.syncFromUpcomingJson(this, raw)
+    ReminderStorage.setUpcomingJson(appCtx, raw)
+    ReminderAlarmScheduler.syncFromUpcomingJson(appCtx, raw)
+  }
+}
+`;
+}
+
+function buildServiceKt(pkg) {
+  return `package ${pkg}.reminders
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import java.util.concurrent.ThreadLocalRandom
+
+class BackgroundReminderService : Service() {
+  companion object {
+    private const val SERVICE_NOTIF_ID = 9042
+    private const val MAX_BACKOFF_INTERVAL_MS = 30_000L
+    private const val UPCOMING_SYNC_INTERVAL_MS = 90_000L
+
+    @Volatile
+    var isRunning: Boolean = false
+
+    fun ensureStarted(context: Context) {
+      val appCtx = context.applicationContext
+      if (!ReminderStorage.isEnabled(appCtx)) {
+        stopServiceCleanly(appCtx)
+        return
+      }
+      ReminderWatchdogScheduler.scheduleSoon(appCtx, ReminderWatchdogScheduler.WATCHDOG_INTERVAL_MS)
+      val intent = Intent(appCtx, BackgroundReminderService::class.java)
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          appCtx.startForegroundService(intent)
+        } else {
+          appCtx.startService(intent)
+        }
+      } catch (_: Throwable) {}
+    }
+
+    fun stopServiceCleanly(context: Context) {
+      val appCtx = context.applicationContext
+      ReminderWatchdogScheduler.cancel(appCtx)
+      try {
+        appCtx.stopService(Intent(appCtx, BackgroundReminderService::class.java))
+      } catch (_: Throwable) {}
+    }
+  }
+
+  @Volatile
+  private var active = false
+  private var workerThread: Thread? = null
+  @Volatile
+  private var nextPollDelayMs = ReminderPoller.DEFAULT_POLL_INTERVAL_MS
+  @Volatile
+  private var failureStreak = 0
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (!ReminderStorage.isEnabled(this)) {
+      stopSelf()
+      return START_NOT_STICKY
+    }
+
+    ReminderNotifier.ensureChannels(this)
+    val notif = buildServiceNotification()
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(SERVICE_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+      } else {
+        startForeground(SERVICE_NOTIF_ID, notif)
+      }
+    } catch (_: Throwable) {
+      isRunning = false
+      ReminderWatchdogScheduler.scheduleSoon(this, 6_000L)
+      stopSelf()
+      return START_NOT_STICKY
+    }
+    isRunning = true
+    ReminderWatchdogScheduler.scheduleSoon(this, ReminderWatchdogScheduler.WATCHDOG_INTERVAL_MS)
+
+    if (!active) {
+      active = true
+      workerThread = Thread {
+        while (active && ReminderStorage.isEnabled(this)) {
+          val now = System.currentTimeMillis()
+          try {
+            val outcome = ReminderPoller.pollDueEvents(this)
+            if (outcome.revoked) {
+              active = false
+              break
+            }
+            if (outcome.ok) {
+              failureStreak = 0
+              nextPollDelayMs = outcome.suggestedPollMs
+            } else {
+              failureStreak = (failureStreak + 1).coerceAtMost(4)
+              val backoff = (ReminderPoller.DEFAULT_POLL_INTERVAL_MS shl failureStreak.coerceAtMost(3)).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
+              val jitter = ThreadLocalRandom.current().nextLong(200L, 1_500L)
+              nextPollDelayMs = (backoff + jitter).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
+            }
+            if (now - ReminderPoller.lastUpcomingSyncMs >= UPCOMING_SYNC_INTERVAL_MS) {
+              ReminderPoller.refreshUpcomingSchedules(this)
+            }
+          } catch (_: Throwable) {
+            failureStreak = (failureStreak + 1).coerceAtMost(4)
+            nextPollDelayMs = (ReminderPoller.DEFAULT_POLL_INTERVAL_MS shl failureStreak.coerceAtMost(3)).coerceAtMost(MAX_BACKOFF_INTERVAL_MS)
+          }
+          try {
+            Thread.sleep(nextPollDelayMs)
+          } catch (_: InterruptedException) {
+            break
+          }
+        }
+        isRunning = false
+        stopSelf()
+      }.apply {
+        name = "CareCircleBgReminderPoll"
+        isDaemon = true
+        start()
+      }
+    }
+
+    return START_STICKY
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (ReminderStorage.isEnabled(applicationContext)) {
+      ReminderWatchdogScheduler.scheduleSoon(applicationContext, 1_500L)
+    }
+    super.onTaskRemoved(rootIntent)
+  }
+
+  override fun onDestroy() {
+    active = false
+    isRunning = false
+    workerThread?.interrupt()
+    workerThread = null
+    if (ReminderStorage.isEnabled(applicationContext)) {
+      ReminderWatchdogScheduler.scheduleSoon(applicationContext, 3_000L)
+    }
+    super.onDestroy()
+  }
+
+  private fun buildServiceNotification(): Notification {
+    val fam = ReminderStorage.getFamilyName(this)
+    val subtitle = if (fam.isNotBlank()) {
+      "Active for $fam · rings even while closed or signed out"
+    } else {
+      "SOS, call & medicine alerts active even when closed"
+    }
+    val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+    val pFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    } else {
+      PendingIntent.FLAG_UPDATE_CURRENT
+    }
+    val pi = launchIntent?.let { PendingIntent.getActivity(this, SERVICE_NOTIF_ID, it, pFlags) }
+
+    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      Notification.Builder(this, ReminderNotifier.SERVICE_CHANNEL_ID)
+    } else {
+      @Suppress("DEPRECATION")
+      Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+    }
+    val iconRes = applicationInfo.icon
+    builder
+      .setSmallIcon(if (iconRes != 0) iconRes else android.R.drawable.ic_lock_idle_alarm)
+      .setContentTitle("CareCircle Reminders")
+      .setContentText(subtitle)
+      .setOngoing(true)
+    if (pi != null) builder.setContentIntent(pi)
+    return builder.build()
   }
 }
 `;
@@ -1023,8 +1460,13 @@ function buildModuleKt(pkg) {
   return `package ${pkg}.reminders
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -1071,12 +1513,14 @@ class BackgroundReminderModule(reactContext: ReactApplicationContext) : ReactCon
     val appCtx = reactApplicationContext.applicationContext
     ReminderStorage.saveConfig(appCtx, apiBase, deviceToken, enabled, ttsEnabled, lang, familyName, heartSafeMode, soundVolume)
     if (ReminderStorage.isEnabled(appCtx)) {
+      ReminderWatchdogScheduler.scheduleSoon(appCtx, ReminderWatchdogScheduler.WATCHDOG_INTERVAL_MS)
       BackgroundReminderService.ensureStarted(appCtx)
       val cached = ReminderStorage.getUpcomingJson(appCtx)
       if (cached.isNotBlank()) {
         ReminderAlarmScheduler.syncFromUpcomingJson(appCtx, cached)
       }
     } else {
+      ReminderWatchdogScheduler.cancel(appCtx)
       ReminderAlarmScheduler.syncFromUpcomingJson(appCtx, "")
       BackgroundReminderService.stopServiceCleanly(appCtx)
     }
@@ -1103,16 +1547,94 @@ class BackgroundReminderModule(reactContext: ReactApplicationContext) : ReactCon
   fun getStatus(promise: Promise) {
     val appCtx = reactApplicationContext.applicationContext
     val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val pm = appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager
     val exactAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
+    val batteryIgnored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      pm.isIgnoringBatteryOptimizations(appCtx.packageName)
+    } else true
+    val notifsEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      nm.areNotificationsEnabled()
+    } else true
     val map = Arguments.createMap().apply {
       putBoolean("supported", true)
       putBoolean("enabled", ReminderStorage.isEnabled(appCtx))
       putBoolean("hasToken", ReminderStorage.getDeviceToken(appCtx).isNotBlank())
       putBoolean("exactAlarmAllowed", exactAllowed)
+      putBoolean("batteryOptimizationIgnored", batteryIgnored)
+      putBoolean("notificationsEnabled", notifsEnabled)
       putDouble("lastEventId", ReminderStorage.getLastEventId(appCtx).toDouble())
       putBoolean("serviceRunning", BackgroundReminderService.isRunning)
     }
     promise.resolve(map)
+  }
+
+  @ReactMethod
+  fun openExactAlarmSettings() {
+    val appCtx = reactApplicationContext.applicationContext
+    try {
+      val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+          data = Uri.parse("package:" + appCtx.packageName)
+        }
+      } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+          data = Uri.parse("package:" + appCtx.packageName)
+        }
+      }
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+    } catch (_: Throwable) {
+      openAppDetailsFallback(appCtx)
+    }
+  }
+
+  @ReactMethod
+  fun openBatterySettings() {
+    val appCtx = reactApplicationContext.applicationContext
+    try {
+      val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+      } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+          data = Uri.parse("package:" + appCtx.packageName)
+        }
+      }
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+    } catch (_: Throwable) {
+      openAppDetailsFallback(appCtx)
+    }
+  }
+
+  @ReactMethod
+  fun openAppNotificationSettings() {
+    val appCtx = reactApplicationContext.applicationContext
+    try {
+      val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+          putExtra(Settings.EXTRA_APP_PACKAGE, appCtx.packageName)
+        }
+      } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+          data = Uri.parse("package:" + appCtx.packageName)
+        }
+      }
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+    } catch (_: Throwable) {
+      openAppDetailsFallback(appCtx)
+    }
+  }
+
+  private fun openAppDetailsFallback(appCtx: Context) {
+    try {
+      val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.parse("package:" + appCtx.packageName)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      appCtx.startActivity(fallback)
+    } catch (_: Throwable) {}
   }
 
   @ReactMethod
@@ -1162,6 +1684,7 @@ function withReminderManifest(config) {
     const app = AndroidConfig.Manifest.getMainApplicationOrThrow(cfg.modResults);
     const serviceName = `${pkg}.reminders.BackgroundReminderService`;
     const alarmReceiverName = `${pkg}.reminders.ReminderAlarmReceiver`;
+    const watchdogReceiverName = `${pkg}.reminders.ReminderWatchdogReceiver`;
     const bootReceiverName = `${pkg}.reminders.ReminderBootReceiver`;
 
     app.service = (app.service || []).filter((s) => s.$?.['android:name'] !== serviceName);
@@ -1170,17 +1693,28 @@ function withReminderManifest(config) {
         'android:name': serviceName,
         'android:enabled': 'true',
         'android:exported': 'false',
+        'android:stopWithTask': 'false',
         'android:foregroundServiceType': 'dataSync',
       },
     });
 
     app.receiver = (app.receiver || []).filter(
-      (r) => r.$?.['android:name'] !== alarmReceiverName && r.$?.['android:name'] !== bootReceiverName,
+      (r) =>
+        r.$?.['android:name'] !== alarmReceiverName &&
+        r.$?.['android:name'] !== watchdogReceiverName &&
+        r.$?.['android:name'] !== bootReceiverName,
     );
     app.receiver.push(
       {
         $: {
           'android:name': alarmReceiverName,
+          'android:enabled': 'true',
+          'android:exported': 'false',
+        },
+      },
+      {
+        $: {
+          'android:name': watchdogReceiverName,
           'android:enabled': 'true',
           'android:exported': 'false',
         },
@@ -1216,12 +1750,31 @@ function withReminderFiles(config) {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, 'ReminderStorage.kt'), buildReminderStorageKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'ReminderNotifier.kt'), buildReminderNotifierKt(pkg), 'utf8');
+      fs.writeFileSync(path.join(dir, 'ReminderWatchdogScheduler.kt'), buildWatchdogSchedulerKt(pkg), 'utf8');
+      fs.writeFileSync(path.join(dir, 'ReminderWatchdogReceiver.kt'), buildWatchdogReceiverKt(pkg), 'utf8');
+      fs.writeFileSync(path.join(dir, 'ReminderPoller.kt'), buildPollerKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'ReminderAlarmScheduler.kt'), buildAlarmSchedulerKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'ReminderAlarmReceiver.kt'), buildAlarmReceiverKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'ReminderBootReceiver.kt'), buildBootReceiverKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'BackgroundReminderService.kt'), buildServiceKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'BackgroundReminderModule.kt'), buildModuleKt(pkg), 'utf8');
       fs.writeFileSync(path.join(dir, 'BackgroundReminderPackage.kt'), buildPackageKt(pkg), 'utf8');
+
+      // Copy bundled siren & ringtone WAVs into Android res/raw so OS alarm channels sound even when React JS is killed.
+      const rawDir = path.join(cfg.modRequest.platformProjectRoot, 'app', 'src', 'main', 'res', 'raw');
+      fs.mkdirSync(rawDir, { recursive: true });
+      const soundCopies = [
+        ['sos.wav', 'cc_sos_alarm.wav'],
+        ['call.wav', 'cc_call_ring.wav'],
+        ['alert.wav', 'cc_alert_tone.wav'],
+        ['message.wav', 'cc_msg_tone.wav'],
+      ];
+      for (const [srcFile, destFile] of soundCopies) {
+        const srcPath = path.join(cfg.modRequest.projectRoot, 'assets', 'sounds', srcFile);
+        if (fs.existsSync(srcPath)) {
+          fs.copyFileSync(srcPath, path.join(rawDir, destFile));
+        }
+      }
       return cfg;
     },
   ]);

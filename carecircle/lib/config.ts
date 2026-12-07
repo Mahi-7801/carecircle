@@ -20,6 +20,7 @@ const FALLBACK = webDefaultBase() ?? 'http://10.0.2.2:4000/api/v1';
 const KNOWN_LAN_HOST = '10.93.109.31';
 const ENV = process.env.EXPO_PUBLIC_API_URL;
 const STORAGE_KEY = 'cc_api_base';
+const MANUAL_KEY = 'cc_api_base_manual';
 
 let runtimeOverride: string | null = webDefaultBase();
 let initPromise: Promise<string> | null = null;
@@ -70,7 +71,7 @@ async function probe(base: string): Promise<boolean> {
     const timer = setTimeout(() => {
       try { controller.abort(); } catch { /* ignore */ }
       resolve(false);
-    }, 950);
+    }, 2400);
     fetch(healthUrl, { signal: controller.signal, headers: { Accept: 'application/json' } })
       .then(async (res) => {
         if (!res.ok) return false;
@@ -113,15 +114,26 @@ export async function initApiBase(): Promise<string> {
   if (initPromise) return initPromise;
   initPromise = (async () => {
     let saved: string | null = null;
-    try { saved = await AsyncStorage.getItem(STORAGE_KEY); } catch { /* ignore */ }
+    let isManual = false;
+    try {
+      const [rawSaved, manualFlag] = await Promise.all([
+        AsyncStorage.getItem(STORAGE_KEY),
+        AsyncStorage.getItem(MANUAL_KEY),
+      ]);
+      saved = rawSaved;
+      isManual = manualFlag === '1';
+    } catch { /* ignore */ }
 
+    const envBase = ENV ? ENV.replace(/\/+$/, '') : null;
     const webBase = webDefaultBase();
     const expoBases = collectHosts().map(apiBaseFor);
+    // Prioritize explicit manual override or bundled production ENV ahead of stale cached LAN URLs.
     const candidates = dedupe([
       ...(webBase ? [webBase] : []),
+      ...(isManual && saved ? [saved] : []),
+      ...(envBase ? [envBase] : []),
       ...expoBases,
-      ...(saved ? [saved] : []),
-      ...(ENV ? [ENV.replace(/\/+$/, '')] : []),
+      ...(!isManual && saved ? [saved] : []),
       apiBaseFor(KNOWN_LAN_HOST),
       'http://localhost:4000/api/v1',
       FALLBACK,
@@ -134,7 +146,7 @@ export async function initApiBase(): Promise<string> {
 
     const found = await Promise.race([
       probeFirstFast(candidates),
-      new Promise<null>((r) => setTimeout(() => r(null), 1600)),
+      new Promise<null>((r) => setTimeout(() => r(null), 2800)),
     ]);
     if (found) {
       runtimeOverride = found;
@@ -144,7 +156,7 @@ export async function initApiBase(): Promise<string> {
       return found;
     }
 
-    runtimeOverride = candidates[0] ?? FALLBACK;
+    runtimeOverride = (isManual && saved) || envBase || webBase || expoBases[0] || saved || FALLBACK;
     return runtimeOverride;
   })();
   return initPromise;
@@ -212,8 +224,17 @@ export async function loadApiBaseOverride(): Promise<void> {
 
 export async function saveApiBaseOverride(url: string | null): Promise<void> {
   try {
-    if (url) await AsyncStorage.setItem(STORAGE_KEY, url);
-    else await AsyncStorage.removeItem(STORAGE_KEY);
+    if (url) {
+      await Promise.all([
+        AsyncStorage.setItem(STORAGE_KEY, url),
+        AsyncStorage.setItem(MANUAL_KEY, '1'),
+      ]);
+    } else {
+      await Promise.all([
+        AsyncStorage.removeItem(STORAGE_KEY),
+        AsyncStorage.removeItem(MANUAL_KEY),
+      ]);
+    }
   } catch { /* ignore */ }
   runtimeOverride = url ? url.replace(/\/+$/, '') : null;
   initPromise = runtimeOverride ? Promise.resolve(runtimeOverride) : null;

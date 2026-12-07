@@ -716,6 +716,13 @@ const en: Record<string, string> = {
   'notice.taskDueVoice': 'Care task due now at {time}: {title}.',
   'notice.expenseAddedVoice': 'Expense update from {actor}. Spent rupees {amount} on {category}.',
   'notice.documentAddedVoice': 'Medical document shared by {actor}. Added {title} under {category}.',
+  'notice.checkinOverdueVoice': 'Attention! {member} has not tapped I am fine for the {period} check-in at {time}. Please check on {member} right away.',
+  'profile.androidProtectionTitle': 'Closed-App SOS Protection',
+  'profile.androidProtectionOk': 'Active — Notifications, exact alarms & battery unrestricted',
+  'profile.androidProtectionWarn': 'Tap below so SOS rings aloud even when CareCircle is closed',
+  'profile.allowExactAlarms': 'Allow Alarms & Reminders',
+  'profile.allowBatteryUnrestricted': 'Set Battery Unrestricted',
+  'profile.allowNotifications': 'Enable Notifications',
 
   // ---- errors ----
   'err.400': 'Please check the details and try again.',
@@ -1444,6 +1451,13 @@ const te: Record<string, string> = {
   'notice.taskDueVoice': '{time} కు చేయవలసిన పని సమయం అయింది: {title}.',
   'notice.expenseAddedVoice': '{actor} ఖర్చు నమోదు చేశారు. {category} కోసం {amount} రూపాయలు ఖర్చు చేశారు.',
   'notice.documentAddedVoice': '{actor} వైద్య పత్రం షేర్ చేశారు. {category} లో {title} జోడించారు.',
+  'notice.checkinOverdueVoice': 'హెచ్చరిక! {member} గారు {time} {period} చెక్-ఇన్ లో నేను బాగున్నాను అని క్లిక్ చేయలేదు. దయచేసి వెంటనే {member} గారిని పరిశీలించండి.',
+  'profile.androidProtectionTitle': 'యాప్ క్లోజ్ అయినా SOS రక్షణ',
+  'profile.androidProtectionOk': 'ఆక్టివ్ — నోటిఫికేషన్లు, అలారాలు & బ్యాటరీ సిద్ధంగా ఉన్నాయి',
+  'profile.androidProtectionWarn': 'యాప్ క్లోజ్ చేసినా SOS శబ్దం రావడానికి కింద అనుమతులు ఆన్ చేయండి',
+  'profile.allowExactAlarms': 'అలారాలు & రిమైండర్లు అనుమతించండి',
+  'profile.allowBatteryUnrestricted': 'బ్యాటరీ అన్‌రిస్ట్రిక్టెడ్ పెట్టండి',
+  'profile.allowNotifications': 'నోటిఫికేషన్లు ఆన్ చేయండి',
 
   // ---- errors ----
   'err.400': 'వివరాలు తనిఖీ చేసి మళ్ళీ ప్రయత్నించండి.',

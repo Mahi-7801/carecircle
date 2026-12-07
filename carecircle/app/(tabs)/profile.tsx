@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router, useFocusEffect } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Pressable, RefreshControl, StyleSheet, Switch, View } from 'react-native';
+import { Platform, Pressable, RefreshControl, StyleSheet, Switch, View } from 'react-native';
 
 import { CareReportPdfModal } from '../../components/CareReportPdfModal';
 import { HeartSoundControls } from '../../components/HeartSafetyModal';
@@ -37,12 +37,17 @@ export default function ProfileScreen() {
   const { t, lang, setLang } = useLang();
   const { ttsEnabled, setTtsEnabled, heartSafeMode, soundVolume } = useEasyMode();
   const {
+    nativeSupported,
     bgEnabled,
     setBgRemindersEnabled,
     pairInfo,
     saveHeartSafetySettings,
     webNotificationPermission,
     requestWebNotificationPermission,
+    androidHealth,
+    openExactAlarmSettings,
+    openBatterySettings,
+    openAppNotificationSettings,
   } = useBackgroundReminders();
   const [refreshing, setRefreshing] = useState(false);
   const [langOpen, setLangOpen] = useState(false);
@@ -374,6 +379,101 @@ export default function ProfileScreen() {
           </View>
         </Pressable>
         <View style={styles.divider} />
+        {Platform.OS === 'android' && nativeSupported && bgEnabled && androidHealth && (
+          <>
+            <View style={{ paddingVertical: spacing.md, gap: spacing.xs }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+                <View
+                  style={[
+                    styles.rowIcon,
+                    {
+                      backgroundColor:
+                        androidHealth.notificationsEnabled &&
+                          androidHealth.exactAlarmAllowed &&
+                          androidHealth.batteryOptimizationIgnored
+                          ? colors.successLight
+                          : colors.warningLight,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={
+                      androidHealth.notificationsEnabled &&
+                        androidHealth.exactAlarmAllowed &&
+                        androidHealth.batteryOptimizationIgnored
+                        ? 'shield-checkmark'
+                        : 'shield-half-outline'
+                    }
+                    size={20}
+                    color={
+                      androidHealth.notificationsEnabled &&
+                        androidHealth.exactAlarmAllowed &&
+                        androidHealth.batteryOptimizationIgnored
+                        ? colors.success
+                        : colors.warningDark
+                    }
+                  />
+                </View>
+                <View style={styles.prefBody}>
+                  <T bold numberOfLines={2} style={styles.prefTitle}>
+                    {t('profile.androidProtectionTitle')}
+                  </T>
+                  <T
+                    size="xs"
+                    color={
+                      androidHealth.notificationsEnabled &&
+                        androidHealth.exactAlarmAllowed &&
+                        androidHealth.batteryOptimizationIgnored
+                        ? colors.success
+                        : colors.warningDark
+                    }
+                    style={{ marginTop: 2 }}
+                  >
+                    {androidHealth.notificationsEnabled &&
+                      androidHealth.exactAlarmAllowed &&
+                      androidHealth.batteryOptimizationIgnored
+                      ? t('profile.androidProtectionOk')
+                      : t('profile.androidProtectionWarn')}
+                  </T>
+                </View>
+              </View>
+              {(!androidHealth.notificationsEnabled ||
+                !androidHealth.exactAlarmAllowed ||
+                !androidHealth.batteryOptimizationIgnored) && (
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: 4 }}>
+                    {!androidHealth.notificationsEnabled && (
+                      <Button
+                        title={t('profile.allowNotifications')}
+                        size="sm"
+                        variant="outline"
+                        icon="notifications-outline"
+                        onPress={openAppNotificationSettings}
+                      />
+                    )}
+                    {!androidHealth.exactAlarmAllowed && (
+                      <Button
+                        title={t('profile.allowExactAlarms')}
+                        size="sm"
+                        variant="outline"
+                        icon="alarm-outline"
+                        onPress={openExactAlarmSettings}
+                      />
+                    )}
+                    {!androidHealth.batteryOptimizationIgnored && (
+                      <Button
+                        title={t('profile.allowBatteryUnrestricted')}
+                        size="sm"
+                        variant="outline"
+                        icon="battery-charging-outline"
+                        onPress={openBatterySettings}
+                      />
+                    )}
+                  </View>
+                )}
+            </View>
+            <View style={styles.divider} />
+          </>
+        )}
         <View style={{ padding: spacing.md }}>
           <HeartSoundControls
             heartSafeMode={heartSafeMode}

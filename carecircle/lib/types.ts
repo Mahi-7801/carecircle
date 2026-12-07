@@ -744,12 +744,15 @@ export interface FamilyVoiceNoticeEvent {
     | 'TASK_DUE'
     | 'EXPENSE_ADDED'
     | 'DOCUMENT_ADDED'
+    | 'CHECKIN_OVERDUE'
     | string;
   familyId: number;
   title: string;
   body: string;
   spokenText: string;
   actorName?: string | null;
+  memberName?: string | null;
+  period?: string | null;
   familyName?: string | null;
   doctorName?: string | null;
   hospital?: string | null;
