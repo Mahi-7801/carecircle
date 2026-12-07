@@ -727,6 +727,11 @@ const en: Record<string, string> = {
   'profile.testClosedAppBtn': 'Test 5s Closed-App Alert',
   'profile.testClosedAppScheduled': 'Scheduled! Swipe CareCircle closed now — siren will ring in 5 seconds.',
   'profile.androidPairingWait': 'Pairing this device for closed-app & logged-out alerts…',
+  'profile.retryPairing': 'Retry Pairing',
+  'profile.enableProtection': 'Enable Closed-App Protection',
+  'profile.androidTurnOnBg': 'Turn on "Background & Lock-Screen Alerts" above so SOS rings aloud even when closed.',
+  'profile.androidCheckingStatus': 'Checking closed-app device protection status…',
+  'profile.androidUpdateApk': 'Install the latest Android APK build to enable Closed-App SOS Protection.',
 
   // ---- errors ----
   'err.400': 'Please check the details and try again.',
@@ -1466,6 +1471,11 @@ const te: Record<string, string> = {
   'profile.testClosedAppBtn': '5సె. క్లోజ్-యాప్ అలర్ట్ టెస్ట్',
   'profile.testClosedAppScheduled': 'టెస్ట్ సెట్ అయ్యింది! ఇప్పుడే యాప్ క్లోజ్ చేయండి — 5 సెకన్లలో SOS శబ్దం వస్తుంది.',
   'profile.androidPairingWait': 'యాప్ క్లోజ్ & లాగ్అవుట్ అలర్ట్ల కోసం పరికరం జత అవుతోంది…',
+  'profile.retryPairing': 'మళ్ళీ జత చేయండి',
+  'profile.enableProtection': 'క్లోజ్-యాప్ రక్షణ ఆన్ చేయండి',
+  'profile.androidTurnOnBg': 'యాప్ క్లోజ్ అయినా SOS శబ్దం రావడానికి పైన "బ్యాక్‌గ్రౌండ్ & లాక్-స్క్రీన్ అలర్ట్‌లు" ఆన్ చేయండి.',
+  'profile.androidCheckingStatus': 'పరికర రక్షణ స్థితిని తనిఖీ చేస్తోంది…',
+  'profile.androidUpdateApk': 'క్లోజ్-యాప్ SOS రక్షణ కోసం తాజా Android APK ఇన్‌స్టాల్ చేయండి.',
 
   // ---- errors ----
   'err.400': 'వివరాలు తనిఖీ చేసి మళ్ళీ ప్రయత్నించండి.',

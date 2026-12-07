@@ -169,6 +169,8 @@ export default function HomeScreen() {
     heartSafetyCompleted,
     nativeSupported,
     bgEnabled,
+    pairError,
+    retryDevicePair,
     androidHealth,
     openExactAlarmSettings,
     openBatterySettings,
@@ -1519,12 +1521,13 @@ export default function HomeScreen() {
       {Platform.OS === 'android' &&
         nativeSupported &&
         bgEnabled &&
-        androidHealth &&
-        (!androidHealth.notificationsEnabled ||
+        (!androidHealth ||
+          !androidHealth.notificationsEnabled ||
           !androidHealth.exactAlarmAllowed ||
           !androidHealth.batteryOptimizationIgnored ||
           !androidHealth.enabled ||
-          !androidHealth.hasToken) && (
+          !androidHealth.hasToken ||
+          Boolean(pairError)) && (
           <Card style={{ marginBottom: spacing.md, borderColor: colors.warning, borderWidth: 1, backgroundColor: colors.warningLight }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
               <Ionicons name="shield-half-outline" size={20} color={colors.warningDark} />
@@ -1533,14 +1536,25 @@ export default function HomeScreen() {
                   {t('profile.androidProtectionTitle')}
                 </T>
                 <T size="xs" color={colors.warningDark} style={{ marginTop: 2 }}>
-                  {!androidHealth.enabled || !androidHealth.hasToken
-                    ? t('profile.androidPairingWait')
-                    : t('profile.androidProtectionWarn')}
+                  {!androidHealth
+                    ? t('profile.androidCheckingStatus')
+                    : !androidHealth.enabled || !androidHealth.hasToken
+                      ? `${t('profile.androidPairingWait')}${pairError ? ` (${pairError})` : ''}`
+                      : t('profile.androidProtectionWarn')}
                 </T>
               </View>
             </View>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: spacing.sm }}>
-              {!androidHealth.notificationsEnabled && (
+              {(!androidHealth || !androidHealth.enabled || !androidHealth.hasToken || Boolean(pairError)) && (
+                <Button
+                  title={t('profile.retryPairing')}
+                  size="sm"
+                  variant="outline"
+                  icon="refresh-outline"
+                  onPress={retryDevicePair}
+                />
+              )}
+              {androidHealth && !androidHealth.notificationsEnabled && (
                 <Button
                   title={t('profile.allowNotifications')}
                   size="sm"
@@ -1549,7 +1563,7 @@ export default function HomeScreen() {
                   onPress={openAppNotificationSettings}
                 />
               )}
-              {!androidHealth.exactAlarmAllowed && (
+              {androidHealth && !androidHealth.exactAlarmAllowed && (
                 <Button
                   title={t('profile.allowExactAlarms')}
                   size="sm"
@@ -1558,7 +1572,7 @@ export default function HomeScreen() {
                   onPress={openExactAlarmSettings}
                 />
               )}
-              {!androidHealth.batteryOptimizationIgnored && (
+              {androidHealth && !androidHealth.batteryOptimizationIgnored && (
                 <Button
                   title={t('profile.allowBatteryUnrestricted')}
                   size="sm"

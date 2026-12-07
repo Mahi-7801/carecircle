@@ -41,6 +41,8 @@ export default function ProfileScreen() {
     bgEnabled,
     setBgRemindersEnabled,
     pairInfo,
+    pairError,
+    retryDevicePair,
     saveHeartSafetySettings,
     webNotificationPermission,
     requestWebNotificationPermission,
@@ -381,131 +383,147 @@ export default function ProfileScreen() {
           </View>
         </Pressable>
         <View style={styles.divider} />
-        {Platform.OS === 'android' && nativeSupported && bgEnabled && androidHealth && (
-          <>
-            <View style={{ paddingVertical: spacing.md, gap: spacing.xs }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
-                <View
-                  style={[
-                    styles.rowIcon,
-                    {
-                      backgroundColor:
-                        androidHealth.notificationsEnabled &&
-                          androidHealth.exactAlarmAllowed &&
-                          androidHealth.batteryOptimizationIgnored &&
-                          androidHealth.enabled &&
-                          androidHealth.hasToken
-                          ? colors.successLight
-                          : colors.warningLight,
-                    },
-                  ]}
-                >
-                  <Ionicons
-                    name={
-                      androidHealth.notificationsEnabled &&
-                        androidHealth.exactAlarmAllowed &&
-                        androidHealth.batteryOptimizationIgnored &&
-                        androidHealth.enabled &&
-                        androidHealth.hasToken
-                        ? 'shield-checkmark'
-                        : 'shield-half-outline'
-                    }
-                    size={20}
-                    color={
-                      androidHealth.notificationsEnabled &&
-                        androidHealth.exactAlarmAllowed &&
-                        androidHealth.batteryOptimizationIgnored &&
-                        androidHealth.enabled &&
-                        androidHealth.hasToken
-                        ? colors.success
-                        : colors.warningDark
-                    }
-                  />
-                </View>
-                <View style={styles.prefBody}>
-                  <T bold numberOfLines={2} style={styles.prefTitle}>
-                    {t('profile.androidProtectionTitle')}
-                  </T>
-                  <T
-                    size="xs"
-                    color={
-                      androidHealth.notificationsEnabled &&
-                        androidHealth.exactAlarmAllowed &&
-                        androidHealth.batteryOptimizationIgnored &&
-                        androidHealth.enabled &&
-                        androidHealth.hasToken
-                        ? colors.success
-                        : colors.warningDark
-                    }
-                    style={{ marginTop: 2 }}
+        {Platform.OS === 'android' && (() => {
+          const allReady = Boolean(
+            nativeSupported &&
+              bgEnabled &&
+              androidHealth &&
+              androidHealth.notificationsEnabled &&
+              androidHealth.exactAlarmAllowed &&
+              androidHealth.batteryOptimizationIgnored &&
+              androidHealth.enabled &&
+              androidHealth.hasToken,
+          );
+          const needsPairRetry =
+            nativeSupported &&
+            bgEnabled &&
+            (!androidHealth || !androidHealth.hasToken || !androidHealth.enabled || Boolean(pairError));
+          return (
+            <>
+              <View style={{ paddingVertical: spacing.md, gap: spacing.xs }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+                  <View
+                    style={[
+                      styles.rowIcon,
+                      { backgroundColor: allReady ? colors.successLight : colors.warningLight },
+                    ]}
                   >
-                    {!androidHealth.enabled || !androidHealth.hasToken
-                      ? t('profile.androidPairingWait')
-                      : androidHealth.notificationsEnabled &&
-                          androidHealth.exactAlarmAllowed &&
-                          androidHealth.batteryOptimizationIgnored
-                        ? t('profile.androidProtectionOk')
-                        : t('profile.androidProtectionWarn')}
-                  </T>
-                  <T size="xs" color={colors.textMuted} style={{ marginTop: 3 }}>
-                    {`Service: ${androidHealth.serviceRunning ? 'Active (:reminders)' : 'Watchdog Idle'} · Token: ${androidHealth.hasToken ? 'Paired' : 'Missing'} · Poll: ${
-                      androidHealth.lastPollAtMs > 0
-                        ? `HTTP ${androidHealth.lastPollCode || 'ERR'}${androidHealth.lastPollError ? ` (${androidHealth.lastPollError})` : ''} (${Math.max(0, Math.round((Date.now() - androidHealth.lastPollAtMs) / 1000))}s ago)`
-                      : 'Pending'
-                    }`}
-                  </T>
+                    <Ionicons
+                      name={allReady ? 'shield-checkmark' : 'shield-half-outline'}
+                      size={20}
+                      color={allReady ? colors.success : colors.warningDark}
+                    />
+                  </View>
+                  <View style={styles.prefBody}>
+                    <T bold numberOfLines={2} style={styles.prefTitle}>
+                      {t('profile.androidProtectionTitle')}
+                    </T>
+                    <T
+                      size="xs"
+                      color={allReady ? colors.success : colors.warningDark}
+                      style={{ marginTop: 2 }}
+                    >
+                      {!nativeSupported
+                        ? t('profile.androidUpdateApk')
+                        : !bgEnabled
+                          ? t('profile.androidTurnOnBg')
+                          : !androidHealth
+                            ? t('profile.androidCheckingStatus')
+                            : !androidHealth.enabled || !androidHealth.hasToken
+                              ? `${t('profile.androidPairingWait')}${pairError ? ` (${pairError})` : ''}`
+                              : allReady
+                                ? t('profile.androidProtectionOk')
+                                : t('profile.androidProtectionWarn')}
+                    </T>
+                    {nativeSupported && bgEnabled && (
+                      <T size="xs" color={colors.textMuted} style={{ marginTop: 3 }}>
+                        {androidHealth
+                          ? `Service: ${androidHealth.serviceRunning ? 'Active (:reminders)' : 'Watchdog Idle'} · Token: ${androidHealth.hasToken ? 'Paired' : 'Missing'} · Poll: ${
+                              androidHealth.lastPollAtMs > 0
+                                ? `HTTP ${androidHealth.lastPollCode || 'ERR'}${androidHealth.lastPollError ? ` (${androidHealth.lastPollError})` : ''} (${Math.max(0, Math.round((Date.now() - androidHealth.lastPollAtMs) / 1000))}s ago)`
+                                : 'Pending'
+                            }`
+                          : `Service: Checking · Token: ${pairInfo?.token ? 'Paired' : 'Pending'}`}
+                      </T>
+                    )}
+                  </View>
+                </View>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: 4 }}>
+                  {nativeSupported && !bgEnabled && (
+                    <Button
+                      title={t('profile.enableProtection')}
+                      size="sm"
+                      variant="outline"
+                      icon="shield-checkmark-outline"
+                      onPress={() => {
+                        if (!requireFeatureOrPrompt('backgroundReminders', t('plans.lockedBg'))) return;
+                        void setBgRemindersEnabled(true);
+                      }}
+                    />
+                  )}
+                  {needsPairRetry && (
+                    <Button
+                      title={t('profile.retryPairing')}
+                      size="sm"
+                      variant="outline"
+                      icon="refresh-outline"
+                      onPress={retryDevicePair}
+                    />
+                  )}
+                  {nativeSupported && bgEnabled && androidHealth && !androidHealth.notificationsEnabled && (
+                    <Button
+                      title={t('profile.allowNotifications')}
+                      size="sm"
+                      variant="outline"
+                      icon="notifications-outline"
+                      onPress={openAppNotificationSettings}
+                    />
+                  )}
+                  {nativeSupported && bgEnabled && androidHealth && !androidHealth.exactAlarmAllowed && (
+                    <Button
+                      title={t('profile.allowExactAlarms')}
+                      size="sm"
+                      variant="outline"
+                      icon="alarm-outline"
+                      onPress={openExactAlarmSettings}
+                    />
+                  )}
+                  {nativeSupported && bgEnabled && androidHealth && !androidHealth.batteryOptimizationIgnored && (
+                    <Button
+                      title={t('profile.allowBatteryUnrestricted')}
+                      size="sm"
+                      variant="outline"
+                      icon="battery-charging-outline"
+                      onPress={openBatterySettings}
+                    />
+                  )}
+                  {nativeSupported && bgEnabled && (
+                    <>
+                      <Button
+                        title={t('profile.allowAutostart')}
+                        size="sm"
+                        variant="outline"
+                        icon="rocket-outline"
+                        onPress={openAutostartSettings}
+                      />
+                      <Button
+                        title={t('profile.testClosedAppBtn')}
+                        size="sm"
+                        variant="outline"
+                        icon="volume-high-outline"
+                        onPress={async () => {
+                          const ok = await triggerClosedAppTest();
+                          if (ok) setToast(t('profile.testClosedAppScheduled'));
+                        }}
+                      />
+                    </>
+                  )}
                 </View>
               </View>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginTop: 4 }}>
-                {!androidHealth.notificationsEnabled && (
-                  <Button
-                    title={t('profile.allowNotifications')}
-                    size="sm"
-                    variant="outline"
-                    icon="notifications-outline"
-                    onPress={openAppNotificationSettings}
-                  />
-                )}
-                {!androidHealth.exactAlarmAllowed && (
-                  <Button
-                    title={t('profile.allowExactAlarms')}
-                    size="sm"
-                    variant="outline"
-                    icon="alarm-outline"
-                    onPress={openExactAlarmSettings}
-                  />
-                )}
-                {!androidHealth.batteryOptimizationIgnored && (
-                  <Button
-                    title={t('profile.allowBatteryUnrestricted')}
-                    size="sm"
-                    variant="outline"
-                    icon="battery-charging-outline"
-                    onPress={openBatterySettings}
-                  />
-                )}
-                <Button
-                  title={t('profile.allowAutostart')}
-                  size="sm"
-                  variant="outline"
-                  icon="rocket-outline"
-                  onPress={openAutostartSettings}
-                />
-                <Button
-                  title={t('profile.testClosedAppBtn')}
-                  size="sm"
-                  variant="outline"
-                  icon="volume-high-outline"
-                  onPress={async () => {
-                    const ok = await triggerClosedAppTest();
-                    if (ok) setToast(t('profile.testClosedAppScheduled'));
-                  }}
-                />
-              </View>
-            </View>
-            <View style={styles.divider} />
-          </>
-        )}
+              <View style={styles.divider} />
+            </>
+          );
+        })()}
         <View style={{ padding: spacing.md }}>
           <HeartSoundControls
             heartSafeMode={heartSafeMode}

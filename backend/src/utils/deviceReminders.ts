@@ -109,16 +109,23 @@ export async function ensureDeviceReminderSchema(): Promise<void> {
           CONSTRAINT fk_dra_event FOREIGN KEY (event_id) REFERENCES device_reminder_events (id) ON DELETE CASCADE
         ) ENGINE=InnoDB
       `);
-      for (const [col, alterSql] of [
-        ['target_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN target_user_id BIGINT UNSIGNED DEFAULT NULL AFTER doctor_user_id'],
-        ['exclude_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN exclude_user_id BIGINT UNSIGNED DEFAULT NULL AFTER target_user_id'],
-        ['call_id', 'ALTER TABLE device_reminder_events ADD COLUMN call_id BIGINT UNSIGNED DEFAULT NULL AFTER emergency_id'],
+      for (const [tableName, col, alterSql] of [
+        ['device_reminder_tokens', 'device_name', 'ALTER TABLE device_reminder_tokens ADD COLUMN device_name VARCHAR(120) DEFAULT NULL'],
+        ['device_reminder_tokens', 'expo_push_token', 'ALTER TABLE device_reminder_tokens ADD COLUMN expo_push_token VARCHAR(255) DEFAULT NULL'],
+        ['device_reminder_tokens', 'enabled', 'ALTER TABLE device_reminder_tokens ADD COLUMN enabled TINYINT(1) NOT NULL DEFAULT 1'],
+        ['device_reminder_tokens', 'last_event_id', 'ALTER TABLE device_reminder_tokens ADD COLUMN last_event_id BIGINT UNSIGNED NOT NULL DEFAULT 0'],
+        ['device_reminder_tokens', 'last_seen_at', 'ALTER TABLE device_reminder_tokens ADD COLUMN last_seen_at DATETIME DEFAULT NULL'],
+        ['device_reminder_events', 'doctor_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN doctor_user_id BIGINT UNSIGNED DEFAULT NULL'],
+        ['device_reminder_events', 'target_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN target_user_id BIGINT UNSIGNED DEFAULT NULL'],
+        ['device_reminder_events', 'exclude_user_id', 'ALTER TABLE device_reminder_events ADD COLUMN exclude_user_id BIGINT UNSIGNED DEFAULT NULL'],
+        ['device_reminder_events', 'emergency_id', 'ALTER TABLE device_reminder_events ADD COLUMN emergency_id BIGINT UNSIGNED DEFAULT NULL'],
+        ['device_reminder_events', 'call_id', 'ALTER TABLE device_reminder_events ADD COLUMN call_id BIGINT UNSIGNED DEFAULT NULL'],
       ] as const) {
         try {
           const [cols] = await pool.execute(
             `SELECT COUNT(*) AS c FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'device_reminder_events' AND COLUMN_NAME = ?`,
-            [col]
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+            [tableName, col]
           );
           if (Number((cols as Array<{ c: number }>)[0]?.c ?? 0) === 0) {
             await pool.execute(alterSql);

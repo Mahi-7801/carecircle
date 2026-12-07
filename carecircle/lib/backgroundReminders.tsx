@@ -192,6 +192,8 @@ export type BackgroundRemindersContextValue = {
   bgEnabled: boolean;
   setBgRemindersEnabled: (next: boolean) => Promise<void>;
   pairInfo: DevicePairInfo | null;
+  pairError: string | null;
+  retryDevicePair: () => void;
   unpairOnDevice: () => Promise<void>;
   upcomingItems: DeviceUpcomingScheduleItem[];
   refreshUpcoming: () => Promise<DeviceUpcomingScheduleItem[]>;
@@ -232,6 +234,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
   const [clientKey, setClientKey] = useState<string | null>(null);
   const [bgEnabled, setBgEnabledState] = useState(true);
   const [pairInfo, setPairInfo] = useState<DevicePairInfo | null>(null);
+  const [pairError, setPairError] = useState<string | null>(null);
   const [upcomingItems, setUpcomingItems] = useState<DeviceUpcomingScheduleItem[]>([]);
   const [localAnswered, setLocalAnswered] = useState<{ userId: number; answered: boolean } | null>(null);
   const [androidHealth, setAndroidHealth] = useState<AndroidBgHealth | null>(null);
@@ -311,6 +314,27 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     };
   }, []);
 
+  const refreshAndroidHealth = useCallback(async () => {
+    if (Platform.OS !== 'android' || !nativeReminderBridge?.getStatus) return;
+    try {
+      const s = await nativeReminderBridge.getStatus();
+      setAndroidHealth({
+        enabled: s.enabled ?? false,
+        hasToken: s.hasToken ?? false,
+        apiBase: s.apiBase ?? '',
+        serviceRunning: s.serviceRunning ?? false,
+        lastPollAtMs: s.lastPollAtMs ?? 0,
+        lastPollCode: s.lastPollCode ?? 0,
+        lastPollError: s.lastPollError ?? '',
+        exactAlarmAllowed: s.exactAlarmAllowed ?? true,
+        batteryOptimizationIgnored: s.batteryOptimizationIgnored ?? true,
+        notificationsEnabled: s.notificationsEnabled ?? true,
+      });
+    } catch {
+      /* ignore native status query errors */
+    }
+  }, []);
+
   // Sync native Android ForegroundService / BootReceiver / AlarmManager config whenever state changes
   const syncNativeConfig = useCallback(
     async (
@@ -334,11 +358,14 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
           Boolean(heartSafe),
           Math.max(0, Math.min(100, Math.round(volume))),
         );
+        if (Platform.OS === 'android') {
+          await refreshAndroidHealth();
+        }
       } catch {
         /* ignore native bridge errors */
       }
     },
-    [],
+    [refreshAndroidHealth],
   );
 
   // Load per-user local "asked at least once" state (covers already-logged-in cached sessions too)
@@ -413,7 +440,9 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       return list;
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
+        pairedKeyRef.current = null;
         await persistPairInfo(null);
+        setPairRetryTick((n) => n + 1);
       }
       return [];
     }
@@ -423,10 +452,17 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
   const pairedKeyRef = useRef<string | null>(null);
   const [pairRetryTick, setPairRetryTick] = useState(0);
 
+  const retryDevicePair = useCallback(() => {
+    pairedKeyRef.current = null;
+    setPairError(null);
+    setPairRetryTick((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     if (!ready || !clientKey || !bgEnabled) return;
     if (status !== 'authed' || !user?.id) {
       pairedKeyRef.current = null;
+      setPairError(null);
       return;
     }
     const pairSignature = `${user.id}:${familyId ?? 0}:${clientKey}`;
@@ -458,6 +494,7 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
         });
         if (cancelled) return;
         pairedKeyRef.current = pairSignature;
+        setPairError(null);
         const next: DevicePairInfo = {
           token: res.token,
           userId: res.userId ?? user.id,
@@ -470,10 +507,16 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
         lastEventIdRef.current = res.latestEventId;
         await persistPairInfo(next);
         await refreshUpcoming();
-      } catch {
-        // Retry pairing in 15s if backend was restarting or briefly unavailable
+      } catch (err) {
+        // Expose readable error & retry pairing quickly so device never silently stays unpaired
         if (!cancelled) {
-          retryTimer = setTimeout(() => setPairRetryTick((n) => n + 1), 15_000);
+          const msg =
+            err instanceof Error
+              ? err.message
+              : String((err as { message?: string })?.message ?? 'Pairing failed');
+          setPairError(msg);
+          pairedKeyRef.current = null;
+          retryTimer = setTimeout(() => setPairRetryTick((n) => n + 1), 6_000);
         }
       }
     })();
@@ -523,7 +566,9 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       return res;
     } catch (err) {
       if ((err as { status?: number })?.status === 401) {
+        pairedKeyRef.current = null;
         await persistPairInfo(null);
+        setPairRetryTick((n) => n + 1);
       }
       return null;
     }
@@ -571,6 +616,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
         return;
       }
       pairedKeyRef.current = null;
+      setPairError(null);
+      setPairRetryTick((n) => n + 1);
       if (status === 'authed' && clientKey && pairInfoRef.current?.token) {
         await api.patch('/devices/reminder-pair', { clientKey, enabled: true, familyId: familyId ?? null }).catch(() => {});
       }
@@ -611,17 +658,22 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     [bgEnabled, lang, patchUser, setSoundPrefs, status, syncNativeConfig, ttsEnabled, user?.id],
   );
 
-  // Re-sync native config and upcoming schedules whenever the app returns to foreground while paired
+  // Re-sync native config or retry pairing whenever the app returns to foreground
   useEffect(() => {
-    if (!ready || !bgEnabled || !pairInfo?.token) return;
+    if (!ready || !bgEnabled) return;
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        void syncNativeConfig(pairInfoRef.current, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume);
-        void refreshUpcoming();
+        if (!pairInfoRef.current?.token && status === 'authed' && user?.id) {
+          pairedKeyRef.current = null;
+          setPairRetryTick((n) => n + 1);
+        } else if (pairInfoRef.current?.token) {
+          void syncNativeConfig(pairInfoRef.current, bgEnabled, ttsEnabled, lang, heartSafeMode, soundVolume);
+          void refreshUpcoming();
+        }
       }
     });
     return () => sub.remove();
-  }, [ready, bgEnabled, pairInfo?.token, heartSafeMode, lang, soundVolume, ttsEnabled, syncNativeConfig, refreshUpcoming]);
+  }, [ready, bgEnabled, status, user?.id, heartSafeMode, lang, soundVolume, ttsEnabled, syncNativeConfig, refreshUpcoming]);
 
   const markNativeDelivered = useCallback((dedupeKey: string) => {
     try {
@@ -718,27 +770,6 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
     };
   }, [bgEnabled, heartSafeMode, heartSafetyCompleted, lang, soundVolume, status, syncNativeConfig, ttsEnabled]);
 
-  const refreshAndroidHealth = useCallback(async () => {
-    if (Platform.OS !== 'android' || !nativeReminderBridge?.getStatus) return;
-    try {
-      const s = await nativeReminderBridge.getStatus();
-      setAndroidHealth({
-        enabled: s.enabled ?? false,
-        hasToken: s.hasToken ?? false,
-        apiBase: s.apiBase ?? '',
-        serviceRunning: s.serviceRunning ?? false,
-        lastPollAtMs: s.lastPollAtMs ?? 0,
-        lastPollCode: s.lastPollCode ?? 0,
-        lastPollError: s.lastPollError ?? '',
-        exactAlarmAllowed: s.exactAlarmAllowed ?? true,
-        batteryOptimizationIgnored: s.batteryOptimizationIgnored ?? true,
-        notificationsEnabled: s.notificationsEnabled ?? true,
-      });
-    } catch {
-      /* ignore native status query errors */
-    }
-  }, []);
-
   const triggerClosedAppTest = useCallback(async (): Promise<boolean> => {
     if (Platform.OS !== 'android' || !nativeReminderBridge?.triggerClosedAppTest) return false;
     try {
@@ -787,6 +818,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       bgEnabled,
       setBgRemindersEnabled,
       pairInfo,
+      pairError,
+      retryDevicePair,
       unpairOnDevice,
       upcomingItems,
       refreshUpcoming,
@@ -814,6 +847,8 @@ export function BackgroundRemindersProvider({ children }: { children: React.Reac
       bgEnabled,
       setBgRemindersEnabled,
       pairInfo,
+      pairError,
+      retryDevicePair,
       unpairOnDevice,
       upcomingItems,
       refreshUpcoming,

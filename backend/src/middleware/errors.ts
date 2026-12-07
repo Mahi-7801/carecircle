@@ -27,6 +27,11 @@ export function errorHandler(
     });
     return;
   }
+  // Malformed JSON request body → 400
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Malformed JSON request body' } });
+    return;
+  }
   // MySQL duplicate key → 409
   const anyErr = err as { code?: string; errno?: number; message?: string };
   if (anyErr?.code === 'ER_DUP_ENTRY' || anyErr?.errno === 1062) {
