@@ -513,20 +513,20 @@ object ReminderNotifier {
     return (dedupeKey.hashCode() and 0x0fffffff) + 2000
   }
 
+  @Suppress("DEPRECATION")
   private fun isScreenUnlockedAndInteractive(context: Context): Boolean {
-    return try {
+    try {
       val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
       val interactive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
         pm.isInteractive
       } else {
-        @Suppress("DEPRECATION")
         pm.isScreenOn
       }
       if (!interactive) return false
       val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-      !km.isKeyguardLocked
+      return !km.isKeyguardLocked
     } catch (_: Throwable) {
-      false
+      return false
     }
   }
 
