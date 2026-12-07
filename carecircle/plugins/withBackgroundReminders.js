@@ -1214,7 +1214,8 @@ object ReminderPoller {
           setRequestProperty("X-Device-Token", token)
         }
         conn.outputStream.use { os ->
-          os.write("{\"eventId\":$eventId}".toByteArray(Charsets.UTF_8))
+          val payloadBytes = JSONObject().put("eventId", eventId).toString().toByteArray(Charsets.UTF_8)
+          os.write(payloadBytes)
         }
         conn.responseCode
       } catch (_: Throwable) {
