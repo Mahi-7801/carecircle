@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { pool } from '../config/db.js';
 import { requireAuth, type AuthedRequest } from '../middleware/auth.js';
 import { requireFamily, assertMemberOfFamily, type FamilyAccess } from '../middleware/family.js';
-import { broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
+import { broadcastToFamily, broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
 import { ensureCareModuleSchema } from '../utils/careModuleSchema.js';
 import { badRequest, notFound, unauthorized } from '../utils/errors.js';
 import { inferMediaKind, MAX_MEDIA_BYTES, resolveStoredFilePath, saveMediaAsset } from '../utils/mediaStorage.js';
@@ -133,7 +133,8 @@ tasksRouter.post('/families/:familyId/tasks', requireFamily, async (req, res, ne
 
     if (dueNorm) {
       broadcastToPairedDevices({ familyId: fa.familyId, payload: { type: 'schedule:sync', familyId: fa.familyId } });
-      void triggerTaskReminderCheck().catch(() => {});
+      void broadcastToFamily(fa.familyId, { type: 'schedule:sync', familyId: fa.familyId }).catch(() => {});
+      await triggerTaskReminderCheck().catch(() => {});
     }
     res.status(201).json(mapped);
   } catch (err) {
@@ -198,8 +199,9 @@ tasksRouter.patch('/tasks/:taskId', async (req, res, next) => {
       [task.id]
     );
     broadcastToPairedDevices({ familyId: Number(task.family_id), payload: { type: 'schedule:sync', familyId: Number(task.family_id) } });
+    void broadcastToFamily(Number(task.family_id), { type: 'schedule:sync', familyId: Number(task.family_id) }).catch(() => {});
     if (body.dueAt !== undefined || body.status === 'TODO' || body.status === 'IN_PROGRESS') {
-      void triggerTaskReminderCheck().catch(() => {});
+      await triggerTaskReminderCheck().catch(() => {});
     }
     res.json(mapTask((rows as Record<string, any>[])[0]));
   } catch (err) {
@@ -212,6 +214,8 @@ tasksRouter.delete('/tasks/:taskId', async (req, res, next) => {
     const r = req as unknown as AuthedRequest;
     const task = await loadTask(Number(req.params.taskId), r.userId);
     await pool.execute('DELETE FROM care_tasks WHERE id = ?', [task.id]);
+    broadcastToPairedDevices({ familyId: Number(task.family_id), payload: { type: 'schedule:sync', familyId: Number(task.family_id) } });
+    void broadcastToFamily(Number(task.family_id), { type: 'schedule:sync', familyId: Number(task.family_id) }).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
     next(err);

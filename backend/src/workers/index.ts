@@ -28,21 +28,53 @@ const DUE_REMINDER_INTERVAL_MS = 2_000;
 const DUE_REMINDER_WINDOW_MS = 15 * 60_000;
 const OUTBOX_INTERVAL_MS = 15_000;
 const ESCALATION_INTERVAL_MS = 60_000;
-const CHECKIN_INTERVAL_MS = 60_000;
+const CHECKIN_INTERVAL_MS = 15_000;
 const HORIZON_HOURS = 24; // generate occurrences up to 24h ahead
 
 const LEADER_LOCK_NAME = 'carecircle_workers_leader_v1';
 const LEADER_HEARTBEAT_MS = 30_000;
+const LEADER_RETRY_MS = 5_000;
 
 let timers: NodeJS.Timeout[] = [];
 let leaderTimer: NodeJS.Timeout | null = null;
 let leaderConn: mysql.PoolConnection | null = null;
 let leaderBusy = false;
 let workersStarted = false;
+let leaderFailCount = 0;
+let lastGenAt: string | null = null;
+let lastMedAt: string | null = null;
+let lastApptAt: string | null = null;
+let lastTaskAt: string | null = null;
+let lastCheckInAt: string | null = null;
+let lastWorkerError: string | null = null;
 let medDueBusy = false;
 let apptDueBusy = false;
 let taskDueBusy = false;
 let outboxBusy = false;
+
+export function getWorkerStats(): {
+  started: boolean;
+  isLeader: boolean;
+  leaderFailCount: number;
+  lastGenAt: string | null;
+  lastMedAt: string | null;
+  lastApptAt: string | null;
+  lastTaskAt: string | null;
+  lastCheckInAt: string | null;
+  lastError: string | null;
+} {
+  return {
+    started: workersStarted,
+    isLeader: Boolean(leaderConn),
+    leaderFailCount,
+    lastGenAt,
+    lastMedAt,
+    lastApptAt,
+    lastTaskAt,
+    lastCheckInAt,
+    lastError: lastWorkerError,
+  };
+}
 
 async function runDueMedicineGuard(): Promise<void> {
   if (medDueBusy) return;
@@ -118,6 +150,7 @@ async function ensureWorkerLeader(): Promise<void> {
     if (leaderConn) {
       try {
         await leaderConn.ping();
+        leaderFailCount = 0;
         if (!workersStarted) startWorkerLoops();
         return;
       } catch {
@@ -136,6 +169,7 @@ async function ensureWorkerLeader(): Promise<void> {
       const [rows] = await conn.query('SELECT GET_LOCK(?, 0) AS got', [LEADER_LOCK_NAME]);
       const got = Number((rows as Array<{ got?: number | null }>)[0]?.got ?? 0) === 1;
       if (got) {
+        leaderFailCount = 0;
         leaderConn = conn;
         conn.on('error', () => {
           if (leaderConn === conn) {
@@ -146,13 +180,27 @@ async function ensureWorkerLeader(): Promise<void> {
         startWorkerLoops();
       } else {
         conn.release();
-        clearWorkerLoops();
+        leaderFailCount += 1;
+        // If another instance/stale proxy socket holds GET_LOCK > 15s (3 retries), fail-safe start idempotent loops anyway
+        if (leaderFailCount >= 3) {
+          if (!workersStarted) {
+            console.warn('[workers] GET_LOCK held across 3 checks; starting idempotent fail-safe worker loops');
+            startWorkerLoops();
+          }
+        } else {
+          clearWorkerLoops();
+          setTimeout(safeRun(ensureWorkerLeader), LEADER_RETRY_MS).unref?.();
+        }
       }
     } catch {
       try {
         conn.release();
       } catch {
         /* ignore */
+      }
+      leaderFailCount += 1;
+      if (leaderFailCount >= 3 && !workersStarted) {
+        startWorkerLoops();
       }
     }
   } finally {
@@ -216,7 +264,11 @@ export async function triggerOutboxSend(): Promise<void> {
 
 function safeRun(fn: () => Promise<void>) {
   return () => {
-    fn().catch((err) => console.error('[worker]', fn.name, err?.message ?? err));
+    fn().catch((err) => {
+      const msg = String(err?.message ?? err);
+      lastWorkerError = `${fn.name}: ${msg}`;
+      console.error('[worker]', fn.name, msg);
+    });
   };
 }
 
@@ -231,6 +283,7 @@ function utcDateStr(d: Date): string {
 // 1. Occurrence + alert generation
 // ---------------------------------------------------------------------------
 async function occurrenceGenerator(): Promise<void> {
+  lastGenAt = new Date().toISOString();
   const now = new Date();
   const horizon = new Date(now.getTime() + HORIZON_HOURS * 3600_000);
   // Widen SQL date range slightly (±1 day) so all time zones near midnight are covered.
@@ -262,8 +315,10 @@ async function occurrenceGenerator(): Promise<void> {
     for (const dayOffset of [0, 1]) {
       const day = new Date(Date.UTC(localNow.year, localNow.month - 1, localNow.day + dayOffset));
       const dateStr = utcDateStr(day);
-      if (dateStr < String(raw.start_date)) continue;
-      if (raw.end_date && dateStr > String(raw.end_date)) continue;
+      const startDateStr = String(raw.start_date ?? '').slice(0, 10);
+      const endDateStr = raw.end_date ? String(raw.end_date).slice(0, 10) : null;
+      if (dateStr < startDateStr) continue;
+      if (endDateStr && dateStr > endDateStr) continue;
 
       const weekdayIso = day.getUTCDay() === 0 ? 7 : day.getUTCDay(); // 1=Mon..7=Sun
       if (raw.recurrence === 'WEEKDAYS' && weekdayIso > 5) continue;
@@ -286,6 +341,7 @@ async function occurrenceGenerator(): Promise<void> {
       created++;
       const occurrenceId = Number((ins as { insertId: number }).insertId);
       broadcastToPairedDevices({ familyId, payload: { type: 'schedule:sync', familyId } });
+      void broadcastToFamily(familyId, { type: 'schedule:sync', familyId }).catch(() => {});
 
       // One alert per occurrence (unique on occurrence_id); deadline_at stored in UTC for escalator()
       const [alertIns] = await pool.execute(
@@ -653,6 +709,7 @@ async function escalator(): Promise<void> {
 // 5. Due medicine reminder broadcaster (triggers at exact scheduled time)
 // ---------------------------------------------------------------------------
 async function dueMedicineReminderWorker(): Promise<void> {
+  lastMedAt = new Date().toISOString();
   const now = new Date();
   const [rows] = await pool.execute(
     `SELECT o.id AS occurrence_id, o.medicine_id, o.family_id,
@@ -668,10 +725,10 @@ async function dueMedicineReminderWorker(): Promise<void> {
      LEFT JOIN family_alerts fa ON fa.occurrence_id = o.id
      WHERE o.status = 'SCHEDULED'
        AND m.status = 'ACTIVE'
-       AND o.scheduled_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
-                              AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
-     ORDER BY o.scheduled_at ASC
-     LIMIT 100`
+       AND o.scheduled_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 13 HOUR)
+                              AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 HOUR)
+     ORDER BY o.scheduled_at DESC
+     LIMIT 2000`
   );
 
   let triggered = 0;
@@ -848,6 +905,7 @@ async function dispatchAppointmentAlert(
 // 6. Due appointment reminder worker (voice + Doctor/Family chat alert)
 // ---------------------------------------------------------------------------
 async function dueAppointmentReminderWorker(): Promise<void> {
+  lastApptAt = new Date().toISOString();
   await ensureDoctorLinkSchema();
   const now = new Date();
   const [rows] = await pool.execute(
@@ -863,10 +921,10 @@ async function dueAppointmentReminderWorker(): Promise<void> {
      LEFT JOIN doctors d ON d.id = a.doctor_id
      WHERE a.status = 'SCHEDULED'
        AND (a.due_notified_at IS NULL OR a.early_notified_at IS NULL)
-       AND a.appointment_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
-                                AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
-     ORDER BY a.appointment_at ASC
-     LIMIT 100`
+       AND a.appointment_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 13 HOUR)
+                                AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 HOUR)
+     ORDER BY a.appointment_at DESC
+     LIMIT 2000`
   );
 
   let triggered = 0;
@@ -924,6 +982,7 @@ async function dueAppointmentReminderWorker(): Promise<void> {
 let lastCheckInEnsureMs = 0;
 
 async function checkInMonitor(): Promise<void> {
+  lastCheckInAt = new Date().toISOString();
   const nowMs = Date.now();
   if (nowMs - lastCheckInEnsureMs >= 5 * 60_000) {
     lastCheckInEnsureMs = nowMs;
@@ -1028,6 +1087,26 @@ async function checkInMonitor(): Promise<void> {
         route: '/checkin',
       },
     }).catch(() => {});
+
+    // Also remind the member themselves so they know to tap "I'm Fine" even when app is closed/open
+    await publishReminderEvent({
+      familyId,
+      targetUserIds: [memberUserId],
+      eventType: 'alert:voice_notice',
+      payload: {
+        type: 'alert:voice_notice',
+        familyId,
+        noticeKind: 'CHECKIN_DUE',
+        title: `${periodWord} Check-In Due`,
+        body: `Please tap "I'm Fine" now (${timeLabel}).`,
+        spokenText: `Reminder for ${memberName}. It is time for your ${periodWord} check-in at ${timeLabel}. Please open CareCircle and tap I am fine.`,
+        actorName: memberName,
+        memberName,
+        period: periodRaw,
+        timeLabel,
+        route: '/checkin',
+      },
+    }).catch(() => {});
   }
 
   if (alerted > 0) {
@@ -1037,6 +1116,7 @@ async function checkInMonitor(): Promise<void> {
 }
 
 async function dueTaskReminderWorker(): Promise<void> {
+  lastTaskAt = new Date().toISOString();
   const now = new Date();
   const [rows] = await pool.execute(
     `SELECT t.id, t.family_id, t.title, t.priority, t.assigned_to, t.created_by,
@@ -1049,10 +1129,10 @@ async function dueTaskReminderWorker(): Promise<void> {
      WHERE t.status IN ('TODO','IN_PROGRESS')
        AND t.due_at IS NOT NULL
        AND t.reminded_at IS NULL
-       AND t.due_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
-                        AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 HOUR)
-     ORDER BY t.due_at ASC
-     LIMIT 80`
+       AND t.due_at BETWEEN DATE_SUB(UTC_TIMESTAMP(), INTERVAL 13 HOUR)
+                        AND DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 HOUR)
+     ORDER BY t.due_at DESC
+     LIMIT 2000`
   ).catch(() => [[]] as unknown[]);
 
   let triggeredTasks = 0;

@@ -7,6 +7,7 @@ import { DateField, formatTime12Label, TimeField } from '../../components/DateTi
 import { MedicinePhotoPicker } from '../../components/MedicineMedia';
 import { Banner, Button, Card, Input, PageHeader, Screen, SectionTitle, Select, T } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
+import { useBackgroundReminders } from '../../lib/backgroundReminders';
 import { useFamily } from '../../lib/family';
 import { todayISO, WEEKDAYS } from '../../lib/format';
 import { useLang } from '../../lib/lang';
@@ -19,8 +20,6 @@ type ScheduleDraft = {
   timeOfDay: string;
   recurrence: Recurrence;
   weekdays: number[];
-  startDate: string;
-  endDate: string;
 };
 
 const FOOD_OPTIONS = [
@@ -38,6 +37,7 @@ const TIME_PRESETS = [
 
 export default function AddMedicineScreen() {
   const { familyId, members } = useFamily();
+  const { refreshUpcoming } = useBackgroundReminders();
   const { t } = useLang();
   const [name, setName] = useState('');
   const [dosage, setDosage] = useState('');
@@ -50,7 +50,7 @@ export default function AddMedicineScreen() {
   const [endDate, setEndDate] = useState('');
   const [pickedPhoto, setPickedPhoto] = useState<PickedMedicineImage | null>(null);
   const [schedules, setSchedules] = useState<ScheduleDraft[]>([
-    { label: 'Morning', timeOfDay: '08:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7], startDate: todayISO(), endDate: '' },
+    { label: 'Morning', timeOfDay: '08:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7] },
   ]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -64,7 +64,7 @@ export default function AddMedicineScreen() {
   }, [familyId]);
 
   const addSchedule = () => {
-    setSchedules((s) => [...s, { label: '', timeOfDay: '13:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7], startDate: startDate || todayISO(), endDate: endDate || '' }]);
+    setSchedules((s) => [...s, { label: '', timeOfDay: '13:00', recurrence: 'DAILY', weekdays: [1, 2, 3, 4, 5, 6, 7] }]);
   };
 
   const updateSchedule = (index: number, patch: Partial<ScheduleDraft>) => {
@@ -107,10 +107,11 @@ export default function AddMedicineScreen() {
           timeOfDay: s.timeOfDay,
           recurrence: s.recurrence,
           weekdays: s.recurrence === 'CUSTOM' ? s.weekdays : undefined,
-          startDate: s.startDate || startDate,
-          endDate: s.endDate || endDate || undefined,
+          startDate: startDate || todayISO(),
+          endDate: endDate || undefined,
         });
       }
+      void refreshUpcoming();
       router.back();
     } catch (e) {
       setErr(errorMessage(e));
@@ -233,9 +234,9 @@ export default function AddMedicineScreen() {
           <TimeField
             label={t('common.time')}
             value={s.timeOfDay}
-            targetDate={s.startDate}
+            targetDate={startDate}
             onChange={(v) => updateSchedule(index, { timeOfDay: v })}
-            onTimerDateChange={(d) => updateSchedule(index, { startDate: d })}
+            onTimerDateChange={setStartDate}
           />
           <Select
             label={t('med.recurrence')}
@@ -263,14 +264,6 @@ export default function AddMedicineScreen() {
               })}
             </View>
           )}
-          <View style={styles.dateRow}>
-            <View style={{ flex: 1 }}>
-              <DateField label={t('med.startDate')} value={s.startDate} onChange={(v) => updateSchedule(index, { startDate: v })} />
-            </View>
-            <View style={{ flex: 1 }}>
-              <DateField label={t('med.endDate')} value={s.endDate} optional placeholder="Optional" onChange={(v) => updateSchedule(index, { endDate: v })} />
-            </View>
-          </View>
         </Card>
       ))}
 

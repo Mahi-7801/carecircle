@@ -9,6 +9,15 @@ import type { Family, FamilyMember, ListResponse } from './types';
 const FAMILY_KEY = 'cc_family_id';
 const FAMILY_CACHE_KEY = 'family:snapshot';
 
+function detectDeviceTimeZone(): string | undefined {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return tz && tz.trim().length > 1 ? tz.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 type FamilySnapshot = {
   families: Family[];
   familyId: number | null;
@@ -49,7 +58,11 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const loadDetail = useCallback(async (id: number) => {
-    const res = await api.get<Family & { members?: FamilyMember[] }>(`/families/${id}`);
+    const res = await api.get<Family & { timezone?: string; members?: FamilyMember[] }>(`/families/${id}`);
+    const deviceTz = detectDeviceTimeZone();
+    if (deviceTz && deviceTz.toUpperCase() !== 'UTC' && (!res.timezone || res.timezone.toUpperCase() === 'UTC')) {
+      void api.patch(`/families/${id}/timezone`, { timezone: deviceTz, onlyIfUtc: true }).catch(() => {});
+    }
     const nextFamily: Family = { id: res.id, name: res.name };
     const nextMembers = res.members ?? [];
     setFamily(nextFamily);
@@ -156,7 +169,7 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
 
   const createFamily = useCallback(
     async (name: string): Promise<Family> => {
-      const created = await api.post<Family>('/families', { name });
+      const created = await api.post<Family>('/families', { name, timezone: detectDeviceTimeZone() });
       await AsyncStorage.setItem(FAMILY_KEY, String(created.id));
       await reload(false);
       return created;

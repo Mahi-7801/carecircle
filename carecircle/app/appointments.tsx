@@ -6,6 +6,7 @@ import { DateField, LiveScheduleCountdown, TimeField } from '../components/DateT
 import { EmptyCard, FeatureHeader, InfoRow, SectionCard } from '../components/FeatureShell';
 import { Badge, Button, Card, ConfirmDialog, ErrorView, Input, Loading, Screen, Select, T } from '../components/ui';
 import { api, errorMessage } from '../lib/api';
+import { useBackgroundReminders } from '../lib/backgroundReminders';
 import { getCached, readCache, setCache } from '../lib/cache';
 import { useFamily } from '../lib/family';
 import { formatDateTime, todayISO } from '../lib/format';
@@ -26,6 +27,7 @@ const REMIND_OPTIONS = [
 export default function AppointmentsScreen() {
   const { familyId, loading: familyLoading } = useFamily();
   const { subscribe } = useRealtime();
+  const { refreshUpcoming } = useBackgroundReminders();
   const { t } = useLang();
   const snapKey = familyId ? `appointments:${familyId}` : '';
   const initial = snapKey ? getCached<ApptSnap>(snapKey) : undefined;
@@ -124,20 +126,21 @@ export default function AppointmentsScreen() {
       setRemindBeforeMin(0);
       setReason('');
       setToast(t('appt.savedFamilyVoice'));
+      void refreshUpcoming();
       await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }
   };
 
   const patch = async (id: number, status: string) => {
-    try { await api.patch(`/appointments/${id}`, { status }); await load(); }
+    try { await api.patch(`/appointments/${id}`, { status }); void refreshUpcoming(); await load(); }
     catch (e) { setToast(errorMessage(e)); }
   };
 
   const remove = async () => {
     if (!deleteTarget) return;
     setBusy(true);
-    try { await api.del(`/appointments/${deleteTarget.id}`); setDeleteTarget(null); await load(); }
+    try { await api.del(`/appointments/${deleteTarget.id}`); setDeleteTarget(null); void refreshUpcoming(); await load(); }
     catch (e) { setToast(errorMessage(e)); setDeleteTarget(null); }
     finally { setBusy(false); }
   };

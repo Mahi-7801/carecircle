@@ -232,7 +232,7 @@ export async function getFamilyDayWindow(familyId: number, dateOverride?: string
   endUtc: Date;
 }> {
   const [famRows] = await pool.execute(`SELECT timezone FROM families WHERE id = ?`, [familyId]);
-  const familyTz = (famRows as Array<{ timezone?: string | null }>)[0]?.timezone ?? 'UTC';
+  const familyTz = (famRows as Array<{ timezone?: string | null }>)[0]?.timezone ?? 'Asia/Kolkata';
   let localDate = dateOverride;
   if (!localDate) {
     const parts = tzCalendarParts(new Date(), familyTz);
@@ -1098,6 +1098,7 @@ appointmentsRouter.post('/families/:familyId/appointments', requireFamily, async
       doctorUserId: created.doctorUserId ?? null,
       payload: { type: 'schedule:sync', familyId: fa.familyId },
     });
+    void broadcastToFamily(fa.familyId, { type: 'schedule:sync', familyId: fa.familyId }).catch(() => {});
 
     // Notify & voice-announce to all linked family members right when scheduled (unless immediately due right now)
     try {
@@ -1173,7 +1174,7 @@ appointmentsRouter.post('/families/:familyId/appointments', requireFamily, async
       console.error('[appointment:notify]', (err as Error)?.message ?? err);
     }
 
-    void triggerAppointmentReminderCheck().catch((err) => console.error('[appointment]', err?.message ?? err));
+    await triggerAppointmentReminderCheck().catch((err) => console.error('[appointment]', err?.message ?? err));
     res.status(201).json(created);
   } catch (err) {
     next(err);
@@ -1273,8 +1274,14 @@ appointmentsRouter.patch('/appointments/:appointmentId', async (req, res, next) 
       },
     }).catch(() => { });
     if (updated.status === 'SCHEDULED') {
-      void triggerAppointmentReminderCheck().catch((err) => console.error('[appointment]', err?.message ?? err));
+      await triggerAppointmentReminderCheck().catch((err) => console.error('[appointment]', err?.message ?? err));
     }
+    broadcastToPairedDevices({
+      familyId: Number(appt.family_id),
+      doctorUserId: updated.doctorUserId ?? null,
+      payload: { type: 'schedule:sync', familyId: Number(appt.family_id) },
+    });
+    void broadcastToFamily(Number(appt.family_id), { type: 'schedule:sync', familyId: Number(appt.family_id) }).catch(() => {});
     res.json(updated);
   } catch (err) {
     next(err);
@@ -1299,6 +1306,12 @@ appointmentsRouter.delete('/appointments/:appointmentId', async (req, res, next)
         status: 'CANCELLED',
       },
     }).catch(() => { });
+    void broadcastToFamily(Number(appt.family_id), { type: 'schedule:sync', familyId: Number(appt.family_id) }).catch(() => {});
+    broadcastToPairedDevices({
+      familyId: Number(appt.family_id),
+      doctorUserId: existing?.doctorUserId ?? null,
+      payload: { type: 'schedule:sync', familyId: Number(appt.family_id) },
+    });
     res.json({ ok: true });
   } catch (err) {
     next(err);

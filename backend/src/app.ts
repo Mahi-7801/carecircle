@@ -17,6 +17,7 @@ import { callFollowupRouter } from './routes/callFollowup.js';
 import { chatPublicRouter, chatRouter } from './routes/chat.js';
 import { pingDb } from './config/db.js';
 import { getRealtimeStats } from './realtime/hub.js';
+import { getWorkerStats } from './workers/index.js';
 
 export function createApp(): express.Express {
   const app = express();
@@ -86,7 +87,12 @@ export function createApp(): express.Express {
 
   // health: liveness vs readiness distinction
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', uptime: Math.round(process.uptime()), realtime: getRealtimeStats() });
+    res.json({
+      status: 'ok',
+      uptime: Math.round(process.uptime()),
+      realtime: getRealtimeStats(),
+      workers: getWorkerStats(),
+    });
   });
   app.get('/ready', async (_req, res) => {
     try {

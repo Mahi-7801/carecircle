@@ -43,14 +43,32 @@ function mapMember(row: Record<string, any>) {
   };
 }
 
+function normalizeTimeZone(tz?: string | null): string | null {
+  const clean = tz?.trim();
+  if (!clean) return null;
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: clean });
+    return clean;
+  } catch {
+    return null;
+  }
+}
+
 /** Create family; creator becomes ADMIN. */
 familiesRouter.post('/', async (req, res, next) => {
   try {
-    const body = z.object({ name: z.string().min(2).max(120) }).parse(req.body);
+    const body = z
+      .object({
+        name: z.string().min(2).max(120),
+        timezone: z.string().max(64).optional(),
+      })
+      .parse(req.body);
+    const resolvedTz = normalizeTimeZone(body.timezone) ?? 'Asia/Kolkata';
     const r = req as unknown as AuthedRequest;
     const familyId = await withTransaction(async (conn) => {
-      const [ins] = await conn.execute('INSERT INTO families (name, created_by) VALUES (?, ?)', [
+      const [ins] = await conn.execute('INSERT INTO families (name, timezone, created_by) VALUES (?, ?, ?)', [
         body.name,
+        resolvedTz,
         r.userId,
       ]);
       const id = Number((ins as { insertId: number }).insertId);
@@ -144,6 +162,38 @@ familiesRouter.get('/:familyId', requireFamilyOrLinkedDoctor, async (req, res, n
       myRole: fa.role,
       members: (memberRows as Record<string, any>[]).map(mapMember),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Update family timezone cleanly (or upgrade legacy UTC default from device). */
+familiesRouter.patch('/:familyId/timezone', requireFamily, async (req, res, next) => {
+  try {
+    const fa = req as unknown as FamilyAccess;
+    const body = z
+      .object({
+        timezone: z.string().min(2).max(64),
+        onlyIfUtc: z.boolean().optional(),
+      })
+      .parse(req.body);
+    const cleanTz = normalizeTimeZone(body.timezone);
+    if (!cleanTz) throw badRequest('INVALID_TIMEZONE', 'Unsupported IANA time zone');
+    if (body.onlyIfUtc) {
+      await pool.execute(
+        `UPDATE families SET timezone = ? WHERE id = ? AND (timezone IS NULL OR timezone = '' OR UPPER(timezone) = 'UTC')`,
+        [cleanTz, fa.familyId]
+      );
+    } else {
+      await pool.execute('UPDATE families SET timezone = ? WHERE id = ?', [cleanTz, fa.familyId]);
+    }
+    const [rows] = await pool.execute(
+      `SELECT f.id, f.name, f.timezone, f.created_at,
+              (SELECT COUNT(*) FROM family_members m WHERE m.family_id = f.id AND m.status='ACTIVE') AS member_count
+       FROM families f WHERE f.id = ?`,
+      [fa.familyId]
+    );
+    res.json(mapFamily((rows as Record<string, any>[])[0]));
   } catch (err) {
     next(err);
   }

@@ -22,6 +22,7 @@ import {
   T,
 } from '../../components/ui';
 import { api, errorMessage } from '../../lib/api';
+import { useBackgroundReminders } from '../../lib/backgroundReminders';
 import { useFamily } from '../../lib/family';
 import { todayISO, WEEKDAYS } from '../../lib/format';
 import { useLang } from '../../lib/lang';
@@ -46,6 +47,7 @@ interface Detail {
 export default function MedicineDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { familyId } = useFamily();
+  const { refreshUpcoming } = useBackgroundReminders();
   const { t } = useLang();
   const [detail, setDetail] = useState<Detail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -175,6 +177,7 @@ export default function MedicineDetailScreen() {
       setScheduleOpen(false);
       setSchedEndDate('');
       setToast(t('common.saved'));
+      void refreshUpcoming();
       await load(true);
     } catch (e) {
       setErr(errorMessage(e));
@@ -188,6 +191,7 @@ export default function MedicineDetailScreen() {
   const deleteSchedule = async (sid: number) => {
     try {
       await api.del(`/schedules/${sid}`);
+      void refreshUpcoming();
       await load(true);
     } catch (e) {
       setErr(errorMessage(e));
@@ -301,7 +305,16 @@ export default function MedicineDetailScreen() {
         />
       </View>
 
-      <SectionTitle title={t('med.schedules')} action={{ label: t('med.addSchedule'), onPress: () => setScheduleOpen(true) }} />
+      <SectionTitle
+        title={t('med.schedules')}
+        action={{
+          label: t('med.addSchedule'),
+          onPress: () => {
+            setSchedStartDate(todayISO());
+            setScheduleOpen(true);
+          },
+        }}
+      />
       {detail.schedules.length === 0 ? (
         <Card><T color={colors.textMuted}>{t('med.noAccess')}</T></Card>
       ) : (

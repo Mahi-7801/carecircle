@@ -1501,9 +1501,9 @@ object ReminderPoller {
           val nTitle = ev.optString("title", "CareCircle Alert")
           val nBody = ev.optString("body", "")
           val spoken = ev.optString("spokenText", nTitle)
-          val isSafetyOrTask = (noticeKind == "CHECKIN_OVERDUE" || noticeKind == "TASK_DUE")
+          val isSafetyOrTask = (noticeKind == "CHECKIN_OVERDUE" || noticeKind == "CHECKIN_DUE" || noticeKind == "TASK_DUE")
           if (isSafetyOrTask) hasUrgentAlert = true
-          val shouldForceSpeak = (noticeKind == "CHECKIN_OVERDUE" || noticeKind == "TASK_DUE" || noticeKind == "TASK_ASSIGNED" || noticeKind == "APPOINTMENT_CREATED")
+          val shouldForceSpeak = (isSafetyOrTask || noticeKind == "TASK_ASSIGNED" || noticeKind == "APPOINTMENT_CREATED")
           ReminderNotifier.showAndSpeak(
             appCtx,
             dedupeKey,

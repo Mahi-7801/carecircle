@@ -6,6 +6,7 @@ import { DateField, LiveScheduleCountdown, TimeField } from '../components/DateT
 import { EmptyCard, FeatureHeader, SectionCard } from '../components/FeatureShell';
 import { Badge, Button, Card, ErrorView, Input, Loading, ModalSheet, Screen, Select, T } from '../components/ui';
 import { api, errorMessage } from '../lib/api';
+import { useBackgroundReminders } from '../lib/backgroundReminders';
 import { getCached, readCache, setCache } from '../lib/cache';
 import { useFamily } from '../lib/family';
 import { formatDateTime, todayISO } from '../lib/format';
@@ -19,6 +20,7 @@ const NEXT: Record<string, string> = { TODO: 'IN_PROGRESS', IN_PROGRESS: 'COMPLE
 export default function TasksScreen() {
   const { familyId, members, loading: familyLoading } = useFamily();
   const { subscribe } = useRealtime();
+  const { refreshUpcoming } = useBackgroundReminders();
   const { t } = useLang();
   const cacheKey = familyId ? `tasks:${familyId}` : '';
   const initial = cacheKey ? getCached<CareTask[]>(cacheKey) : undefined;
@@ -98,6 +100,7 @@ export default function TasksScreen() {
       setTitle('');
       setDescription('');
       setAssignedTo('');
+      void refreshUpcoming();
       await load();
     } catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }
@@ -105,7 +108,7 @@ export default function TasksScreen() {
 
   const cycle = async (task: CareTask) => {
     setBusy(true);
-    try { await api.patch(`/tasks/${task.id}`, { status: NEXT[task.status] ?? 'TODO' }); await load(); }
+    try { await api.patch(`/tasks/${task.id}`, { status: NEXT[task.status] ?? 'TODO' }); void refreshUpcoming(); await load(); }
     catch (e) { setToast(errorMessage(e)); }
     finally { setBusy(false); }
   };

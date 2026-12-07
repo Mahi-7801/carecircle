@@ -675,33 +675,39 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const scheduleAlertVoice = useCallback(
-    (speechText: string, opts?: { repeat?: boolean; playBell?: boolean; fallbackText?: string }) => {
+    (
+      speechText: string,
+      opts?: { repeat?: boolean; playBell?: boolean; playAlert?: boolean; urgent?: boolean; fallbackText?: string }
+    ) => {
       if (isSosAlarmActive()) return;
       clearMedSpeechTimers();
-      // Speak dynamic voice reminder directly without playing a conflicting bell sound
+      if (opts?.playAlert) {
+        void playSound('alert');
+      } else if (opts?.playBell) {
+        void playSound('message');
+      }
       if (ttsRef.current) {
-        if (opts?.playBell) void playSound('message');
+        const delayMs = opts?.playAlert ? 420 : opts?.playBell ? 180 : 60;
+        const speechOpts =
+          opts?.fallbackText || opts?.urgent
+            ? {
+              ...(opts?.fallbackText ? { fallbackText: opts.fallbackText } : {}),
+              ...(opts?.urgent ? { urgent: true } : {}),
+            }
+            : undefined;
         medSpeechTimerRef.current = setTimeout(() => {
           if (ttsRef.current && !isSosAlarmActive()) {
-            speakReminder(
-              speechText,
-              langRef.current,
-              opts?.fallbackText ? { fallbackText: opts.fallbackText } : undefined
-            );
+            speakReminder(speechText, langRef.current, speechOpts);
           }
-        }, opts?.playBell ? 180 : 60);
+        }, delayMs);
         if (opts?.repeat !== false) {
           medRepeatTimerRef.current = setTimeout(() => {
             if (ttsRef.current && !isSosAlarmActive()) {
-              speakReminder(
-                speechText,
-                langRef.current,
-                opts?.fallbackText ? { fallbackText: opts.fallbackText } : undefined
-              );
+              speakReminder(speechText, langRef.current, speechOpts);
             }
           }, 13_000);
         }
-      } else {
+      } else if (!opts?.playAlert) {
         void playSound('alert');
       }
     },
@@ -751,7 +757,10 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
       if (!isSosAlarmActive()) {
         incomingMedOccRef.current = reminder.occurrenceId;
-        scheduleAlertVoice(buildMedicineReminderSpeech(reminder, tRef.current));
+        scheduleAlertVoice(buildMedicineReminderSpeech(reminder, tRef.current), {
+          playAlert: true,
+          urgent: true,
+        });
         setIncomingMedReminder(reminder);
       }
 
@@ -792,7 +801,12 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         incomingApptIdRef.current = appt.appointmentId;
         const speech = buildAppointmentSpeech(appt, tRef.current);
         const enFallback = `Appointment reminder for ${appt.familyName || 'your family'}. ${appt.timeLabel} with ${appt.doctorName}${appt.hospital ? ` at ${appt.hospital}` : ''}.${appt.reason ? ` ${appt.reason}` : ''}`;
-        scheduleAlertVoice(speech, { playBell: false, repeat: true, fallbackText: enFallback });
+        scheduleAlertVoice(speech, {
+          playAlert: true,
+          urgent: true,
+          repeat: true,
+          fallbackText: enFallback,
+        });
         setIncomingApptReminder(appt);
       }
 
@@ -820,13 +834,18 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         showWebOSNotification(evt.title, evt.body, dedupeKey);
       }
       const isCheckInOverdue = evt.noticeKind === 'CHECKIN_OVERDUE';
+      const isCheckInDue = evt.noticeKind === 'CHECKIN_DUE';
+      const isUrgentNotice =
+        isCheckInOverdue || isCheckInDue || evt.noticeKind === 'TASK_DUE' || evt.noticeKind === 'TASK_ASSIGNED';
       if (!isSosAlarmActive()) {
         if (isCheckInOverdue) {
           void playSound('alert');
         }
         scheduleAlertVoice(spoken, {
           playBell: false,
-          repeat: evt.noticeKind === 'TASK_DUE' || isCheckInOverdue,
+          playAlert: !isCheckInOverdue && isUrgentNotice,
+          urgent: isUrgentNotice,
+          repeat: evt.noticeKind === 'TASK_DUE' || isCheckInOverdue || isCheckInDue,
           fallbackText: evt.spokenText || evt.title,
         });
       }

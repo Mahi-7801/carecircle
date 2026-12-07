@@ -6,10 +6,11 @@ import { z } from 'zod';
 import { pool, withTransaction } from '../config/db.js';
 import { requireAuth, type AuthedRequest } from '../middleware/auth.js';
 import { requireFamily, assertMemberOfFamily, type FamilyAccess } from '../middleware/family.js';
-import { broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
+import { broadcastToFamily, broadcastToPairedDevices, publishReminderEvent } from '../realtime/hub.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { detectImageFormat, EXT_TO_IMAGE_MIME } from '../utils/images.js';
 import { STORAGE_ROOT } from '../utils/mediaStorage.js';
+import { tzNowParts } from '../utils/time.js';
 import { triggerOccurrenceGeneration } from '../workers/index.js';
 
 export const medicinesPublicRouter = Router();
@@ -327,6 +328,7 @@ medicinesRouter.patch('/medicines/:medicineId', async (req, res, next) => {
 
     const [rows] = await pool.execute('SELECT * FROM medicines WHERE id = ?', [med.id]);
     broadcastToPairedDevices({ familyId: Number(med.family_id), payload: { type: 'schedule:sync', familyId: Number(med.family_id) } });
+    void broadcastToFamily(Number(med.family_id), { type: 'schedule:sync', familyId: Number(med.family_id) }).catch(() => {});
     res.json(rowsToMedicine((rows as Record<string, any>[])[0]));
   } catch (err) {
     next(err);
@@ -340,6 +342,7 @@ medicinesRouter.delete('/medicines/:medicineId', async (req, res, next) => {
     await pool.execute('DELETE FROM medicines WHERE id = ?', [med.id]);
     await deleteMedicineImageFile(med.image_url);
     broadcastToPairedDevices({ familyId: Number(med.family_id), payload: { type: 'schedule:sync', familyId: Number(med.family_id) } });
+    void broadcastToFamily(Number(med.family_id), { type: 'schedule:sync', familyId: Number(med.family_id) }).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -372,8 +375,9 @@ medicinesRouter.post('/medicines/:medicineId/schedules', async (req, res, next) 
     );
     const id = Number((result as { insertId: number }).insertId);
     const [rows] = await pool.execute('SELECT * FROM medicine_schedules WHERE id = ?', [id]);
-    void triggerOccurrenceGeneration().catch((err) => console.error('[schedule]', err?.message ?? err));
+    await triggerOccurrenceGeneration().catch((err) => console.error('[schedule]', err?.message ?? err));
     broadcastToPairedDevices({ familyId: Number(med.family_id), payload: { type: 'schedule:sync', familyId: Number(med.family_id) } });
+    void broadcastToFamily(Number(med.family_id), { type: 'schedule:sync', familyId: Number(med.family_id) }).catch(() => {});
     res.status(201).json((rows as Record<string, any>[])[0]);
   } catch (err) {
     next(err);
@@ -428,9 +432,10 @@ medicinesRouter.patch('/schedules/:scheduleId', async (req, res, next) => {
     await pool.execute(`UPDATE medicine_schedules SET ${sets.join(', ')} WHERE id = ?`, values);
     const [rows] = await pool.execute('SELECT * FROM medicine_schedules WHERE id = ?', [sched.id]);
     if (body.status !== 'PAUSED') {
-      void triggerOccurrenceGeneration().catch((err) => console.error('[schedule]', err?.message ?? err));
+      await triggerOccurrenceGeneration().catch((err) => console.error('[schedule]', err?.message ?? err));
     }
     broadcastToPairedDevices({ familyId: Number(sched.family_id), payload: { type: 'schedule:sync', familyId: Number(sched.family_id) } });
+    void broadcastToFamily(Number(sched.family_id), { type: 'schedule:sync', familyId: Number(sched.family_id) }).catch(() => {});
     res.json((rows as Record<string, any>[])[0]);
   } catch (err) {
     next(err);
@@ -443,6 +448,7 @@ medicinesRouter.delete('/schedules/:scheduleId', async (req, res, next) => {
     const sched = await loadSchedule(Number(req.params.scheduleId), r.userId);
     await pool.execute('DELETE FROM medicine_schedules WHERE id = ?', [sched.id]);
     broadcastToPairedDevices({ familyId: Number(sched.family_id), payload: { type: 'schedule:sync', familyId: Number(sched.family_id) } });
+    void broadcastToFamily(Number(sched.family_id), { type: 'schedule:sync', familyId: Number(sched.family_id) }).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -454,10 +460,14 @@ medicinesRouter.delete('/schedules/:scheduleId', async (req, res, next) => {
 medicinesRouter.get('/families/:familyId/medicines/today', requireFamily, async (req, res, next) => {
   try {
     const fa = req as unknown as FamilyAccess;
-    const date =
-      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
-        ? req.query.date
-        : new Date().toISOString().slice(0, 10);
+    let date: string;
+    if (typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)) {
+      date = req.query.date;
+    } else {
+      const [famRows] = await pool.execute('SELECT timezone FROM families WHERE id = ?', [fa.familyId]);
+      const familyTz = (famRows as Array<{ timezone?: string | null }>)[0]?.timezone ?? 'Asia/Kolkata';
+      date = tzNowParts(familyTz).dateStr;
+    }
 
     const [rows] = await pool.execute(
       `SELECT o.id AS occurrence_id, o.medicine_id, o.scheduled_at, o.status,
