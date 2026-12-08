@@ -33,6 +33,7 @@
     },
     "android": {
       "package": "com.carecircle.app",
+      "versionCode": 13,
       "permissions": [
         "CAMERA",
         "RECORD_AUDIO",
