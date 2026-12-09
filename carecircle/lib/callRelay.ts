@@ -190,15 +190,18 @@ export function startCanvasFrameSender(
     if (isCamOff()) return;
     const video = getVideoEl();
     if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
-    const maxDim = 280;
+    const maxDim = 240;
     const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
     const w = Math.max(64, Math.round(video.videoWidth * scale));
     const h = Math.max(64, Math.round(video.videoHeight * scale));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
     ctx2d.drawImage(video, 0, 0, w, h);
-    onFrame(canvas.toDataURL('image/jpeg', 0.48));
-  }, 125);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.44);
+    if (dataUrl && dataUrl.startsWith('data:image/')) {
+      onFrame(dataUrl);
+    }
+  }, 180);
 
   return () => clearInterval(timer);
 }

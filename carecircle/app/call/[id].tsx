@@ -27,6 +27,13 @@ import { playSound, startCallRingtone, startOutgoingRingtone, stopCallRingtone }
 import { colors, spacing } from '../../lib/theme';
 import type { ChatCall } from '../../lib/types';
 
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
 type WebViewHandle = { injectJavaScript?: (script: string) => void };
 type NativeWebViewProps = React.ComponentProps<typeof WebView> & { ref?: React.Ref<WebViewHandle> };
 const NativeWebView = WebView as unknown as React.ComponentType<NativeWebViewProps>;
@@ -71,17 +78,34 @@ export default function CallRoomScreen() {
   const facingRef = useRef(facing);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteVideoStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioStreamRef = useRef<MediaStream | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const hasRemoteRtcVideoRef = useRef(false);
   const localVideoElRef = useRef<HTMLVideoElement | null>(null);
   const remoteMediaElRef = useRef<HTMLMediaElement | null>(null);
+  const remoteAudioElRef = useRef<HTMLAudioElement | null>(null);
   const pendingOfferRef = useRef<{ fromUserId: number; sdp: RTCSessionDescriptionInit } | null>(null);
   const pendingAnswerRef = useRef<RTCSessionDescriptionInit | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const readyFromUserRef = useRef<number | null>(null);
   const readyRetryRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const relayBootTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mediaCheckTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const stopAudioRelayRef = useRef<(() => void) | null>(null);
   const stopVideoRelayRef = useRef<(() => void) | null>(null);
+  const relayBootedRef = useRef(false);
+  const peerVideoOkRef = useRef(false);
+  const peerAudioOkRef = useRef(false);
+  const rtcVideoConfirmedRef = useRef(false);
+  const rtcAudioConfirmedRef = useRef(false);
+  const lastSentVideoOkRef = useRef(false);
+  const lastSentAudioOkRef = useRef(false);
+  const prevFramesDecodedRef = useRef(0);
+  const staleVideoTicksRef = useRef(0);
+  const prevAudioBytesRef = useRef(0);
+  const staleAudioTicksRef = useRef(0);
+  const lastOfferSentAtRef = useRef(0);
   const pcmPlayerRef = useRef<PcmAudioPlayer | null>(null);
   const webViewRef = useRef<WebViewHandle | null>(null);
   const wvReadyRef = useRef(false);
@@ -120,10 +144,17 @@ export default function CallRoomScreen() {
   const sendToWebView = useCallback((payload: Record<string, unknown>) => {
     const wv = webViewRef.current;
     if (!wv || !wvReadyRef.current || !wv.injectJavaScript) {
+      if (payload.type === 'stream' && payload.kind === 'frame') {
+        wvPendingRef.current = wvPendingRef.current.filter(
+          (item) => !(item.type === 'stream' && item.kind === 'frame')
+        );
+      }
       wvPendingRef.current.push(payload);
       return;
     }
-    wv.injectJavaScript(`window.__ccHostMsg && window.__ccHostMsg(${JSON.stringify(payload)}); true;`);
+    wv.injectJavaScript(
+      `try{window.__ccHostMsg&&window.__ccHostMsg(${JSON.stringify(payload)})}catch(_e){}true;`
+    );
   }, []);
 
   const exitCallScreen = useCallback(() => {
@@ -139,11 +170,26 @@ export default function CallRoomScreen() {
   useEffect(() => {
     if (Platform.OS !== 'web') return;
     const remoteEl = remoteMediaElRef.current;
-    if (remoteEl && remoteStreamRef.current) {
-      if (remoteEl.srcObject !== remoteStreamRef.current) {
-        remoteEl.srcObject = remoteStreamRef.current;
+    const targetVideoStream = callRef.current?.callType === 'VIDEO'
+      ? (remoteVideoStreamRef.current ?? remoteStreamRef.current)
+      : (remoteAudioStreamRef.current ?? remoteStreamRef.current);
+    if (remoteEl && targetVideoStream) {
+      if (callRef.current?.callType === 'VIDEO') {
+        remoteEl.muted = true;
       }
-      void remoteEl.play?.().catch(() => setNeedAudioTap(true));
+      if (remoteEl.srcObject !== targetVideoStream) {
+        remoteEl.srcObject = targetVideoStream;
+      }
+      void remoteEl.play?.().catch(() => {
+        if (callRef.current?.callType !== 'VIDEO') setNeedAudioTap(true);
+      });
+    }
+    const audioEl = remoteAudioElRef.current;
+    if (audioEl && remoteAudioStreamRef.current) {
+      if (audioEl.srcObject !== remoteAudioStreamRef.current) {
+        audioEl.srcObject = remoteAudioStreamRef.current;
+      }
+      void audioEl.play?.().catch(() => setNeedAudioTap(true));
     }
     const localEl = localVideoElRef.current;
     if (localEl && localStreamRef.current) {
@@ -162,19 +208,34 @@ export default function CallRoomScreen() {
       return;
     }
     pcmPlayerRef.current?.resume();
+    const audioEl = remoteAudioElRef.current;
+    if (audioEl && remoteAudioStreamRef.current) {
+      if (audioEl.srcObject !== remoteAudioStreamRef.current) {
+        audioEl.srcObject = remoteAudioStreamRef.current;
+      }
+      void audioEl.play?.().catch(() => setNeedAudioTap(true));
+    }
     const el = remoteMediaElRef.current;
     if (el) {
-      if (remoteStreamRef.current && el.srcObject !== remoteStreamRef.current) {
-        el.srcObject = remoteStreamRef.current;
+      const targetStream = callRef.current?.callType === 'VIDEO'
+        ? (remoteVideoStreamRef.current ?? remoteStreamRef.current)
+        : (remoteAudioStreamRef.current ?? remoteStreamRef.current);
+      if (targetStream && el.srcObject !== targetStream) {
+        el.srcObject = targetStream;
       }
-      void el.play?.().catch(() => setNeedAudioTap(true));
+      void el.play?.().catch(() => {
+        if (callRef.current?.callType !== 'VIDEO') setNeedAudioTap(true);
+      });
     }
   };
 
   const loadCall = useCallback(async () => {
     if (!Number.isFinite(callId) || authStatus !== 'authed') return;
     try {
-      const res = await api.get<{ call: ChatCall }>(`/calls/${callId}`);
+      const res = await api.get<{ call: ChatCall; iceServers?: RTCIceServer[] }>(`/calls/${callId}`);
+      if (Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+        iceServersRef.current = res.iceServers;
+      }
       setCall(res.call);
     } catch {
       // Handle gently
@@ -274,7 +335,17 @@ export default function CallRoomScreen() {
     };
   }, [activeCallId, activeCallType]);
 
+  const hasVerifiedRemoteWebRtcVideo = useCallback((): boolean => {
+    if (callRef.current?.callType !== 'VIDEO') return false;
+    const stream = remoteVideoStreamRef.current ?? remoteStreamRef.current;
+    if (!stream || !stream.getVideoTracks().some((t) => t.readyState === 'live')) return false;
+    const el = remoteMediaElRef.current;
+    if (!el || typeof HTMLVideoElement === 'undefined' || !(el instanceof HTMLVideoElement)) return false;
+    return el.videoWidth > 0 && el.videoHeight > 0 && el.readyState >= 2;
+  }, []);
+
   const stopWebRelay = useCallback(() => {
+    relayBootedRef.current = false;
     if (relayBootTimerRef.current) {
       clearTimeout(relayBootTimerRef.current);
       relayBootTimerRef.current = null;
@@ -297,11 +368,14 @@ export default function CallRoomScreen() {
     return pcmPlayerRef.current;
   }, []);
 
-  const startWebRelay = useCallback(
+  const syncWebRelaySenders = useCallback(
     (stream: MediaStream | null, callTypeValue: ChatCall['callType']) => {
-      if (Platform.OS !== 'web' || rtcStateRef.current === 'connected') return;
+      if (Platform.OS !== 'web' || !relayBootedRef.current) return;
       ensurePcmPlayer();
-      if (!stopAudioRelayRef.current && stream && stream.getAudioTracks().length > 0) {
+      const needAudio = !peerAudioOkRef.current && Boolean(stream && stream.getAudioTracks().length > 0);
+      const needVideo = callTypeValue === 'VIDEO' && !peerVideoOkRef.current && !camOffRef.current;
+
+      if (needAudio && !stopAudioRelayRef.current && stream) {
         stopAudioRelayRef.current = startPcmAudioSender(
           stream,
           () => mutedRef.current,
@@ -309,8 +383,12 @@ export default function CallRoomScreen() {
             sendWsPayload({ type: 'call:stream', callId, kind: 'audio', sampleRate, data });
           }
         );
+      } else if (!needAudio && stopAudioRelayRef.current) {
+        stopAudioRelayRef.current();
+        stopAudioRelayRef.current = null;
       }
-      if (!stopVideoRelayRef.current && callTypeValue === 'VIDEO') {
+
+      if (needVideo && !stopVideoRelayRef.current) {
         stopVideoRelayRef.current = startCanvasFrameSender(
           () => localVideoElRef.current,
           () => camOffRef.current,
@@ -318,15 +396,43 @@ export default function CallRoomScreen() {
             sendWsPayload({ type: 'call:stream', callId, kind: 'frame', data });
           }
         );
+      } else if (!needVideo && stopVideoRelayRef.current) {
+        stopVideoRelayRef.current();
+        stopVideoRelayRef.current = null;
       }
-      setRelayActive(true);
+
+      setRelayActive(Boolean(stopAudioRelayRef.current || stopVideoRelayRef.current));
     },
     [callId, ensurePcmPlayer, sendWsPayload]
+  );
+
+  const startWebRelay = useCallback(
+    (stream: MediaStream | null, callTypeValue: ChatCall['callType']) => {
+      if (Platform.OS !== 'web') return;
+      relayBootedRef.current = true;
+      syncWebRelaySenders(stream, callTypeValue);
+    },
+    [syncWebRelaySenders]
   );
 
   const cleanupWebRtc = useCallback(() => {
     rtcReadyRef.current = false;
     hasRemoteRtcVideoRef.current = false;
+    rtcVideoConfirmedRef.current = false;
+    rtcAudioConfirmedRef.current = false;
+    peerVideoOkRef.current = false;
+    peerAudioOkRef.current = false;
+    lastSentVideoOkRef.current = false;
+    lastSentAudioOkRef.current = false;
+    prevFramesDecodedRef.current = 0;
+    staleVideoTicksRef.current = 0;
+    prevAudioBytesRef.current = 0;
+    staleAudioTicksRef.current = 0;
+    lastOfferSentAtRef.current = 0;
+    if (mediaCheckTimerRef.current) {
+      clearInterval(mediaCheckTimerRef.current);
+      mediaCheckTimerRef.current = null;
+    }
     stopWebRelay();
     if (pcmPlayerRef.current) {
       pcmPlayerRef.current.close();
@@ -359,6 +465,8 @@ export default function CallRoomScreen() {
       localStreamRef.current = null;
     }
     remoteStreamRef.current = null;
+    remoteVideoStreamRef.current = null;
+    remoteAudioStreamRef.current = null;
     pendingOfferRef.current = null;
     pendingAnswerRef.current = null;
     pendingIceRef.current = [];
@@ -380,6 +488,7 @@ export default function CallRoomScreen() {
       if (pc.signalingState !== 'stable') {
         await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
       }
+      lastOfferSentAtRef.current = Date.now();
       const offer = await pc.createOffer({
         offerToReceiveAudio: true,
         offerToReceiveVideo: currentCall.callType === 'VIDEO',
@@ -434,8 +543,115 @@ export default function CallRoomScreen() {
 
     const startRtc = async () => {
       setRtcState('connecting');
-      const pc = new RTCPeerConnection({ iceServers: [] });
+      const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
       pcRef.current = pc;
+
+      const pollWebMediaHealth = async () => {
+        if (pcRef.current !== pc) return;
+        const vidEl = remoteMediaElRef.current;
+        if (callRef.current?.callType === 'VIDEO' && remoteVideoStreamRef.current && vidEl?.paused) {
+          void vidEl.play?.().catch(() => {});
+        }
+        const vidReady = hasVerifiedRemoteWebRtcVideo();
+        let vidActive = vidReady;
+        let audActive = false;
+
+        if (typeof pc.getStats === 'function') {
+          try {
+            const stats = await pc.getStats();
+            let framesNow = 0;
+            let audioBytesNow = 0;
+            stats.forEach((report: Record<string, unknown>) => {
+              if (report.type === 'inbound-rtp' && !report.isRemote) {
+                if (report.kind === 'video' || report.mediaType === 'video') {
+                  framesNow += Number(report.framesDecoded ?? 0);
+                } else if (report.kind === 'audio' || report.mediaType === 'audio') {
+                  audioBytesNow += Number(report.bytesReceived ?? 0);
+                }
+              }
+            });
+            if (vidReady) {
+              if (framesNow > prevFramesDecodedRef.current) {
+                staleVideoTicksRef.current = 0;
+                vidActive = true;
+              } else if (framesNow > 0 && rtcStateRef.current === 'connected' && staleVideoTicksRef.current < 5) {
+                staleVideoTicksRef.current += 1;
+                vidActive = true;
+              } else {
+                staleVideoTicksRef.current += 1;
+                vidActive = framesNow === 0 ? false : staleVideoTicksRef.current < 5;
+              }
+              prevFramesDecodedRef.current = framesNow;
+            } else {
+              staleVideoTicksRef.current += 1;
+              vidActive = false;
+            }
+            const audioEl = callRef.current?.callType === 'VIDEO' ? remoteAudioElRef.current : remoteMediaElRef.current;
+            if (audioBytesNow > prevAudioBytesRef.current && !audioEl?.paused) {
+              staleAudioTicksRef.current = 0;
+              audActive = true;
+            } else if (audioBytesNow > 0 && rtcStateRef.current === 'connected' && !audioEl?.paused && staleAudioTicksRef.current < 5) {
+              staleAudioTicksRef.current += 1;
+              audActive = true;
+            } else {
+              staleAudioTicksRef.current += 1;
+              audActive = false;
+            }
+            prevAudioBytesRef.current = audioBytesNow;
+          } catch {
+            vidActive = vidReady;
+          }
+        }
+
+        hasRemoteRtcVideoRef.current = vidReady;
+        rtcVideoConfirmedRef.current = vidActive;
+        rtcAudioConfirmedRef.current = audActive;
+
+        if (vidReady) {
+          setRemoteRelayFrame(null);
+          setHasRemoteVideo(true);
+        }
+
+        if (rtcVideoConfirmedRef.current && !lastSentVideoOkRef.current) {
+          lastSentVideoOkRef.current = true;
+          sendWsPayload({
+            type: 'call:signal',
+            callId,
+            ...(readyFromUserRef.current ? { targetUserId: readyFromUserRef.current } : {}),
+            signalType: 'videoOk',
+            data: { active: true },
+          });
+        } else if (!rtcVideoConfirmedRef.current && lastSentVideoOkRef.current && staleVideoTicksRef.current >= 5) {
+          lastSentVideoOkRef.current = false;
+          sendWsPayload({
+            type: 'call:signal',
+            callId,
+            ...(readyFromUserRef.current ? { targetUserId: readyFromUserRef.current } : {}),
+            signalType: 'videoOk',
+            data: { active: false },
+          });
+        }
+
+        if (rtcAudioConfirmedRef.current && !lastSentAudioOkRef.current) {
+          lastSentAudioOkRef.current = true;
+          sendWsPayload({
+            type: 'call:signal',
+            callId,
+            ...(readyFromUserRef.current ? { targetUserId: readyFromUserRef.current } : {}),
+            signalType: 'audioOk',
+            data: { active: true },
+          });
+        } else if (!rtcAudioConfirmedRef.current && lastSentAudioOkRef.current && staleAudioTicksRef.current >= 5) {
+          lastSentAudioOkRef.current = false;
+          sendWsPayload({
+            type: 'call:signal',
+            callId,
+            ...(readyFromUserRef.current ? { targetUserId: readyFromUserRef.current } : {}),
+            signalType: 'audioOk',
+            data: { active: false },
+          });
+        }
+      };
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate) {
@@ -454,16 +670,18 @@ export default function CallRoomScreen() {
         const ice = pc.iceConnectionState;
         if (st === 'connected' || ice === 'connected' || ice === 'completed') {
           setRtcState('connected');
-          stopWebRelay();
-          setRemoteRelayFrame(null);
+          void pollWebMediaHealth();
         } else if (st === 'failed' || ice === 'failed') {
           setRtcState('failed');
+          peerVideoOkRef.current = false;
+          peerAudioOkRef.current = false;
           startWebRelay(localStreamRef.current, activeCallType);
           if (isCallerSide && rtcReadyRef.current) {
             void sendOfferToPeer(pc, readyFromUserRef.current, true).catch(() => {});
           }
         } else if (st === 'disconnected' || ice === 'disconnected') {
           setRtcState('reconnecting');
+          startWebRelay(localStreamRef.current, activeCallType);
         }
       };
       pc.onconnectionstatechange = syncConnectionUi;
@@ -475,40 +693,58 @@ export default function CallRoomScreen() {
           remoteStream = new MediaStream();
           remoteStreamRef.current = remoteStream;
         }
-        let added = false;
-        if (ev.track && !remoteStream.getTracks().some((tr) => tr.id === ev.track.id)) {
-          remoteStream.addTrack(ev.track);
-          added = true;
-        }
+        const tracks: MediaStreamTrack[] = [];
+        if (ev.track) tracks.push(ev.track);
         if (ev.streams?.[0]) {
           for (const st of ev.streams[0].getTracks()) {
-            if (!remoteStream.getTracks().some((tr) => tr.id === st.id)) {
-              remoteStream.addTrack(st);
-              added = true;
-            }
+            if (!tracks.includes(st)) tracks.push(st);
           }
         }
-        if (added) {
-          remoteStream = new MediaStream(remoteStream.getTracks());
-          remoteStreamRef.current = remoteStream;
+        let addedVideo = false;
+        let addedAudio = false;
+        for (const tr of tracks) {
+          if (!remoteStream.getTracks().some((x) => x.id === tr.id)) {
+            remoteStream.addTrack(tr);
+          }
+          if (tr.kind === 'video') {
+            if (!remoteVideoStreamRef.current) remoteVideoStreamRef.current = new MediaStream();
+            if (!remoteVideoStreamRef.current.getTracks().some((x) => x.id === tr.id)) {
+              remoteVideoStreamRef.current.addTrack(tr);
+              addedVideo = true;
+            }
+            tr.onunmute = () => {
+              void remoteMediaElRef.current?.play?.().catch(() => {});
+              void pollWebMediaHealth();
+            };
+            tr.onended = () => {
+              void pollWebMediaHealth();
+            };
+          } else if (tr.kind === 'audio') {
+            if (!remoteAudioStreamRef.current) remoteAudioStreamRef.current = new MediaStream();
+            if (!remoteAudioStreamRef.current.getTracks().some((x) => x.id === tr.id)) {
+              remoteAudioStreamRef.current.addTrack(tr);
+              addedAudio = true;
+            }
+            tr.onunmute = () => {
+              const targetAudio = activeCallType === 'VIDEO' ? remoteAudioElRef.current : remoteMediaElRef.current;
+              void targetAudio?.play?.().catch(() => setNeedAudioTap(true));
+              void pollWebMediaHealth();
+            };
+          }
         }
-        const hasVid = remoteStream.getVideoTracks().length > 0;
-        hasRemoteRtcVideoRef.current = hasVid;
-        if (hasVid) setRemoteRelayFrame(null);
-        setHasRemoteVideo(hasVid);
-        if (ev.track && ev.track.kind === 'video') {
-          ev.track.onunmute = () => {
-            const vidNow = (remoteStreamRef.current?.getVideoTracks().length ?? 0) > 0;
-            hasRemoteRtcVideoRef.current = vidNow;
-            if (vidNow) setRemoteRelayFrame(null);
-            setHasRemoteVideo(vidNow);
-          };
+        if (addedVideo && activeCallType === 'VIDEO' && remoteMediaElRef.current) {
+          remoteMediaElRef.current.muted = true;
+          remoteMediaElRef.current.srcObject = remoteVideoStreamRef.current;
+          void remoteMediaElRef.current.play?.().catch(() => {});
         }
-        const el = remoteMediaElRef.current;
-        if (el) {
-          if (added || el.srcObject !== remoteStream) el.srcObject = remoteStream;
-          void el.play?.().catch(() => setNeedAudioTap(true));
+        if (addedAudio) {
+          const targetAudio = activeCallType === 'VIDEO' ? remoteAudioElRef.current : remoteMediaElRef.current;
+          if (targetAudio) {
+            targetAudio.srcObject = remoteAudioStreamRef.current;
+            void targetAudio.play?.().catch(() => setNeedAudioTap(true));
+          }
         }
+        void pollWebMediaHealth();
       };
 
       let stream: MediaStream | null = null;
@@ -569,12 +805,17 @@ export default function CallRoomScreen() {
 
       rtcReadyRef.current = true;
 
+      if (mediaCheckTimerRef.current) clearInterval(mediaCheckTimerRef.current);
+      mediaCheckTimerRef.current = setInterval(() => {
+        void pollWebMediaHealth();
+      }, 600);
+
       if (relayBootTimerRef.current) clearTimeout(relayBootTimerRef.current);
       relayBootTimerRef.current = setTimeout(() => {
-        if (pcRef.current === pc && rtcStateRef.current !== 'connected') {
+        if (pcRef.current === pc) {
           startWebRelay(localStreamRef.current, activeCallType);
         }
-      }, 2500);
+      }, 1200);
 
       if (isCallerSide) {
         try {
@@ -640,11 +881,17 @@ export default function CallRoomScreen() {
     user?.id,
     acceptOffer,
     flushIceQueue,
+    hasVerifiedRemoteWebRtcVideo,
     sendOfferToPeer,
     sendWsPayload,
     startWebRelay,
-    stopWebRelay,
   ]);
+
+  useEffect(() => {
+    const curr = callRef.current;
+    if (Platform.OS !== 'web' || !relayBootedRef.current || !curr) return;
+    syncWebRelaySenders(localStreamRef.current, curr.callType);
+  }, [camOff, syncWebRelaySenders]);
 
   const handleWebViewMessage = useCallback(
     (rawData: string) => {
@@ -665,6 +912,7 @@ export default function CallRoomScreen() {
           muted: mutedRef.current,
           camOff: camOffRef.current,
           facing: facingRef.current,
+          iceServers: iceServersRef.current,
         };
         sendToWebView(initMsg);
         const queued = wvPendingRef.current.splice(0, wvPendingRef.current.length);
@@ -758,15 +1006,22 @@ export default function CallRoomScreen() {
           });
           return;
         }
-        if (rtcStateRef.current !== 'connected' && !stopAudioRelayRef.current && !stopVideoRelayRef.current) {
+        if (!relayBootedRef.current) {
           startWebRelay(localStreamRef.current, callRef.current?.callType ?? 'VIDEO');
         }
         if (evt.kind === 'audio' && evt.data) {
-          ensurePcmPlayer().playChunk(evt.data, evt.sampleRate ?? 16000);
+          if (!rtcAudioConfirmedRef.current) {
+            ensurePcmPlayer().playChunk(evt.data, evt.sampleRate ?? 16000);
+          }
         } else if (evt.kind === 'frame' && evt.data && callRef.current?.callType === 'VIDEO') {
-          if (!hasRemoteRtcVideoRef.current) {
+          if (!hasVerifiedRemoteWebRtcVideo()) {
             setRemoteRelayFrame(evt.data);
             setHasRemoteVideo(true);
+          }
+        } else if (evt.kind === 'camOff' && evt.data === '1' && callRef.current?.callType === 'VIDEO') {
+          setRemoteRelayFrame(null);
+          if (!hasVerifiedRemoteWebRtcVideo()) {
+            setHasRemoteVideo(false);
           }
         }
         return;
@@ -784,10 +1039,26 @@ export default function CallRoomScreen() {
         }
 
         const pc = pcRef.current;
+        if (evt.signalType === 'videoOk') {
+          const info = (evt.data ?? {}) as { active?: boolean };
+          peerVideoOkRef.current = Boolean(info.active);
+          syncWebRelaySenders(localStreamRef.current, callRef.current?.callType ?? 'VIDEO');
+          return;
+        }
+        if (evt.signalType === 'audioOk') {
+          const info = (evt.data ?? {}) as { active?: boolean };
+          peerAudioOkRef.current = Boolean(info.active);
+          syncWebRelaySenders(localStreamRef.current, callRef.current?.callType ?? 'VIDEO');
+          return;
+        }
         if (evt.signalType === 'ready') {
           readyFromUserRef.current = evt.fromUserId;
           if (pc && rtcReadyRef.current && callRef.current?.callerId === user?.id) {
-            void sendOfferToPeer(pc, evt.fromUserId, false).catch(() => {});
+            const alreadyAnswered = Boolean(pc.currentRemoteDescription);
+            const offerFresh = pc.signalingState === 'have-local-offer' && Date.now() - lastOfferSentAtRef.current < 3000;
+            if (!alreadyAnswered && !offerFresh) {
+              void sendOfferToPeer(pc, evt.fromUserId, false).catch(() => {});
+            }
           }
           return;
         }
@@ -832,9 +1103,11 @@ export default function CallRoomScreen() {
     acceptOffer,
     ensurePcmPlayer,
     flushIceQueue,
+    hasVerifiedRemoteWebRtcVideo,
     sendOfferToPeer,
     sendToWebView,
     startWebRelay,
+    syncWebRelaySenders,
     user?.id,
   ]);
 
@@ -865,6 +1138,9 @@ export default function CallRoomScreen() {
       localStreamRef.current.getVideoTracks().forEach((tr) => {
         tr.enabled = !next;
       });
+    }
+    if (relayBootedRef.current) {
+      sendWsPayload({ type: 'call:stream', callId, kind: 'camOff', data: next ? '1' : '0' });
     }
   };
 
@@ -947,7 +1223,14 @@ export default function CallRoomScreen() {
   };
 
   const topPipOffset = Math.max(insets.top, 16) + 92;
-  const webViewHtml = useMemo(() => buildCallWebViewHtml(topPipOffset), [topPipOffset]);
+  const [initialTopPip] = useState(topPipOffset);
+  const webViewHtml = useMemo(() => buildCallWebViewHtml(initialTopPip), [initialTopPip]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' && wvReadyRef.current) {
+      sendToWebView({ type: 'layout', topPipPx: topPipOffset });
+    }
+  }, [topPipOffset, sendToWebView]);
 
   if (authStatus === 'loading' || loading || !call) {
     return (
@@ -1004,10 +1287,29 @@ export default function CallRoomScreen() {
 
       {Platform.OS === 'web' && call.callType === 'VIDEO' && (
         <>
+          {React.createElement('audio', {
+            ref: remoteAudioElRef,
+            autoPlay: true,
+            playsInline: true,
+            style: { display: 'none' },
+          })}
           {React.createElement('video', {
             ref: remoteMediaElRef,
             autoPlay: true,
+            muted: true,
             playsInline: true,
+            onLoadedMetadata: () => {
+              if (hasVerifiedRemoteWebRtcVideo()) {
+                setRemoteRelayFrame(null);
+                setHasRemoteVideo(true);
+              }
+            },
+            onPlaying: () => {
+              if (hasVerifiedRemoteWebRtcVideo()) {
+                setRemoteRelayFrame(null);
+                setHasRemoteVideo(true);
+              }
+            },
             style: {
               position: 'absolute',
               inset: 0,

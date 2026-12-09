@@ -26,7 +26,8 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     height: 100%;
     object-fit: cover;
     background: #0F172A;
-    display: none;
+    opacity: 0;
+    pointer-events: none;
     z-index: 1;
   }
   #remoteRelay {
@@ -60,12 +61,19 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
 </style>
 </head>
 <body>
-<video id="remoteVideo" autoplay playsinline></video>
+<video id="remoteVideo" autoplay muted playsinline></video>
 <img id="remoteRelay" alt="" />
 <audio id="remoteAudio" autoplay playsinline></audio>
 <video id="localVideo" autoplay muted playsinline></video>
 <script>
 (function () {
+  var DEFAULT_ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
   var remoteVideo = document.getElementById('remoteVideo');
   var remoteRelay = document.getElementById('remoteRelay');
   var remoteAudio = document.getElementById('remoteAudio');
@@ -74,6 +82,9 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
   var pc = null;
   var localStream = null;
   var remoteStream = null;
+  var remoteVideoStream = null;
+  var remoteAudioStream = null;
+  var iceServers = DEFAULT_ICE_SERVERS;
   var callType = 'VIDEO';
   var isCaller = false;
   var isMuted = false;
@@ -88,9 +99,25 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
   var pendingIce = [];
   var readyTimer = null;
   var relayBootTimer = null;
+  var mediaCheckTimer = null;
+  var lastOfferSentAt = 0;
 
+  var relayBooted = false;
   var hasRelayVideo = false;
-  var relaySending = false;
+  var relayAudioSending = false;
+  var relayVideoSending = false;
+  var rtcVideoConfirmed = false;
+  var rtcAudioConfirmed = false;
+  var peerVideoOk = false;
+  var peerAudioOk = false;
+  var lastSentVideoOk = false;
+  var lastSentAudioOk = false;
+  var prevFramesDecoded = 0;
+  var prevVideoBytes = 0;
+  var staleVideoTicks = 0;
+  var prevAudioBytes = 0;
+  var staleAudioTicks = 0;
+
   var txCtx = null;
   var txSource = null;
   var txProc = null;
@@ -114,31 +141,36 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     if (!stream) return false;
     var tracks = stream.getVideoTracks();
     for (var i = 0; i < tracks.length; i += 1) {
-      if (tracks[i].readyState !== 'ended') return true;
+      if (tracks[i].readyState === 'live') return true;
     }
     return false;
   }
 
+  function hasVerifiedRemoteRtcVideo() {
+    if (callType !== 'VIDEO' || !remoteVideo) return false;
+    var stream = remoteVideoStream || remoteStream;
+    if (!hasLiveVideoTrack(stream)) return false;
+    if (remoteVideo.videoWidth <= 0 || remoteVideo.videoHeight <= 0) return false;
+    if (remoteVideo.readyState < 2) return false;
+    return true;
+  }
+
   function notifyState(extra) {
-    var hasRtcVid = callType === 'VIDEO' && hasLiveVideoTrack(remoteStream);
+    var hasRtcVid = hasVerifiedRemoteRtcVideo();
     var hasRemoteVid = callType === 'VIDEO' && (hasRtcVid || hasRelayVideo);
     var hasLocalVid = callType === 'VIDEO' && hasLiveVideoTrack(localStream);
 
     if (callType === 'VIDEO') {
-      if (hasRtcVid) {
-        remoteVideo.style.display = 'block';
-        remoteRelay.style.display = 'none';
-      } else if (hasRelayVideo) {
-        remoteVideo.style.display = 'none';
+      remoteVideo.style.opacity = hasRtcVid ? '1' : '0';
+      if (!hasRtcVid && hasRelayVideo) {
         remoteRelay.style.display = 'block';
       } else {
-        remoteVideo.style.display = 'none';
         remoteRelay.style.display = 'none';
       }
       localVideo.style.display = (hasLocalVid && !isCamOff) ? 'block' : 'none';
       localVideo.style.transform = facing === 'back' ? 'none' : 'scaleX(-1)';
     } else {
-      remoteVideo.style.display = 'none';
+      remoteVideo.style.opacity = '0';
       remoteRelay.style.display = 'none';
       localVideo.style.display = 'none';
     }
@@ -146,7 +178,7 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     var msg = {
       type: 'rtcState',
       state: rtcState,
-      relayActive: relaySending,
+      relayActive: relayAudioSending || relayVideoSending,
       hasRemoteVideo: hasRemoteVid,
       hasLocalVideo: hasLocalVid,
       error: currentError,
@@ -215,12 +247,8 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     return res;
   }
 
-  function stopRelay() {
-    relaySending = false;
-    if (frameTimer) {
-      clearInterval(frameTimer);
-      frameTimer = null;
-    }
+  function stopAudioRelay() {
+    relayAudioSending = false;
     try { if (txProc) txProc.disconnect(); } catch (_e1) {}
     try { if (txSource) txSource.disconnect(); } catch (_e2) {}
     try { if (txSilent) txSilent.disconnect(); } catch (_e3) {}
@@ -231,62 +259,95 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       try { txCtx.close(); } catch (_e4) {}
       txCtx = null;
     }
+  }
+
+  function stopVideoRelay() {
+    relayVideoSending = false;
+    if (frameTimer) {
+      clearInterval(frameTimer);
+      frameTimer = null;
+    }
+  }
+
+  function stopRelay() {
+    stopAudioRelay();
+    stopVideoRelay();
+    notifyState();
+  }
+
+  function startAudioRelay() {
+    if (relayAudioSending || peerAudioOk) return;
+    var Ctor = getAudioCtor();
+    if (!Ctor || !localStream || localStream.getAudioTracks().length === 0) return;
+    relayAudioSending = true;
+    try {
+      txCtx = new Ctor();
+      if (txCtx.state === 'suspended' && txCtx.resume) txCtx.resume().catch(function () {});
+      var audioOnly = new MediaStream(localStream.getAudioTracks());
+      txSource = txCtx.createMediaStreamSource(audioOnly);
+      txProc = txCtx.createScriptProcessor(2048, 1, 1);
+      txSilent = txCtx.createGain();
+      txSilent.gain.value = 0;
+      var acc = [];
+      txProc.onaudioprocess = function (ev) {
+        if (!relayAudioSending || isMuted) {
+          acc = [];
+          return;
+        }
+        var ch = ev.inputBuffer.getChannelData(0);
+        var pcm = downsampleToInt16(ch, txCtx.sampleRate || 48000, 16000);
+        for (var i = 0; i < pcm.length; i += 1) acc.push(pcm[i]);
+        if (acc.length >= 2560) {
+          var batch = new Int16Array(acc);
+          acc = [];
+          post({ type: 'streamOut', kind: 'audio', sampleRate: 16000, data: int16ToBase64(batch) });
+        }
+      };
+      txSource.connect(txProc);
+      txProc.connect(txSilent);
+      txSilent.connect(txCtx.destination);
+    } catch (_e) {
+      stopAudioRelay();
+    }
+  }
+
+  function startVideoRelay() {
+    if (relayVideoSending || peerVideoOk || callType !== 'VIDEO' || !frameCtx) return;
+    relayVideoSending = true;
+    frameTimer = setInterval(function () {
+      if (!relayVideoSending || isCamOff || !localVideo || localVideo.readyState < 2 || localVideo.videoWidth <= 0) return;
+      var maxDim = 240;
+      var scale = Math.min(1, maxDim / Math.max(localVideo.videoWidth, localVideo.videoHeight));
+      var w = Math.max(64, Math.round(localVideo.videoWidth * scale));
+      var h = Math.max(64, Math.round(localVideo.videoHeight * scale));
+      if (frameCanvas.width !== w) frameCanvas.width = w;
+      if (frameCanvas.height !== h) frameCanvas.height = h;
+      frameCtx.drawImage(localVideo, 0, 0, w, h);
+      var dataUrl = frameCanvas.toDataURL('image/jpeg', 0.44);
+      if (dataUrl && dataUrl.indexOf('data:image/') === 0) {
+        post({ type: 'streamOut', kind: 'frame', data: dataUrl });
+      }
+    }, 180);
+  }
+
+  function syncRelaySenders() {
+    if (!relayBooted) return;
+    var needAudio = !peerAudioOk;
+    var needVideo = callType === 'VIDEO' && !peerVideoOk && !isCamOff;
+    if (needAudio && !relayAudioSending) startAudioRelay();
+    else if (!needAudio && relayAudioSending) stopAudioRelay();
+    if (needVideo && !relayVideoSending) startVideoRelay();
+    else if (!needVideo && relayVideoSending) stopVideoRelay();
     notifyState();
   }
 
   function startRelay() {
-    if (relaySending || rtcState === 'connected') return;
-    relaySending = true;
-
-    var Ctor = getAudioCtor();
-    if (Ctor && localStream && localStream.getAudioTracks().length > 0) {
-      try {
-        txCtx = new Ctor();
-        if (txCtx.state === 'suspended' && txCtx.resume) txCtx.resume().catch(function () {});
-        var audioOnly = new MediaStream(localStream.getAudioTracks());
-        txSource = txCtx.createMediaStreamSource(audioOnly);
-        txProc = txCtx.createScriptProcessor(2048, 1, 1);
-        txSilent = txCtx.createGain();
-        txSilent.gain.value = 0;
-        var acc = [];
-        txProc.onaudioprocess = function (ev) {
-          if (!relaySending || isMuted) {
-            acc = [];
-            return;
-          }
-          var ch = ev.inputBuffer.getChannelData(0);
-          var pcm = downsampleToInt16(ch, txCtx.sampleRate || 48000, 16000);
-          for (var i = 0; i < pcm.length; i += 1) acc.push(pcm[i]);
-          if (acc.length >= 2560) {
-            var batch = new Int16Array(acc);
-            acc = [];
-            post({ type: 'streamOut', kind: 'audio', sampleRate: 16000, data: int16ToBase64(batch) });
-          }
-        };
-        txSource.connect(txProc);
-        txProc.connect(txSilent);
-        txSilent.connect(txCtx.destination);
-      } catch (_e) {}
-    }
-
-    if (callType === 'VIDEO' && frameCtx) {
-      frameTimer = setInterval(function () {
-        if (!relaySending || isCamOff || !localVideo || localVideo.readyState < 2 || localVideo.videoWidth <= 0) return;
-        var maxDim = 280;
-        var scale = Math.min(1, maxDim / Math.max(localVideo.videoWidth, localVideo.videoHeight));
-        var w = Math.max(64, Math.round(localVideo.videoWidth * scale));
-        var h = Math.max(64, Math.round(localVideo.videoHeight * scale));
-        if (frameCanvas.width !== w) frameCanvas.width = w;
-        if (frameCanvas.height !== h) frameCanvas.height = h;
-        frameCtx.drawImage(localVideo, 0, 0, w, h);
-        post({ type: 'streamOut', kind: 'frame', data: frameCanvas.toDataURL('image/jpeg', 0.48) });
-      }, 125);
-    }
-
-    notifyState();
+    relayBooted = true;
+    syncRelaySenders();
   }
 
   function playRelayPcm(b64, sampleRate) {
+    if (rtcAudioConfirmed) return;
     var Ctor = getAudioCtor();
     if (!Ctor) return;
     if (!rxCtx) rxCtx = new Ctor();
@@ -315,10 +376,14 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     if (rxCtx && rxCtx.state === 'suspended' && rxCtx.resume) {
       rxCtx.resume().catch(function () {});
     }
-    if (remoteStream) {
-      var el = callType === 'VIDEO' ? remoteVideo : remoteAudio;
-      if (el.srcObject !== remoteStream) el.srcObject = remoteStream;
-      if (el.play) el.play().catch(function () { notifyState({ needAudioTap: true }); });
+    if (remoteVideoStream && remoteVideo) {
+      remoteVideo.muted = true;
+      if (remoteVideo.srcObject !== remoteVideoStream) remoteVideo.srcObject = remoteVideoStream;
+      if (remoteVideo.play) remoteVideo.play().catch(function () {});
+    }
+    if (remoteAudioStream && remoteAudio) {
+      if (remoteAudio.srcObject !== remoteAudioStream) remoteAudio.srcObject = remoteAudioStream;
+      if (remoteAudio.play) remoteAudio.play().catch(function () { notifyState({ needAudioTap: true }); });
     }
   }
 
@@ -338,6 +403,7 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     if (pc.signalingState !== 'stable') {
       try { await pc.setLocalDescription({ type: 'rollback' }); } catch (_e) {}
     }
+    lastOfferSentAt = Date.now();
     var offer = await pc.createOffer({
       offerToReceiveAudio: true,
       offerToReceiveVideo: callType === 'VIDEO',
@@ -395,6 +461,91 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     return await navigator.mediaDevices.getUserMedia({ video: false, audio: audioCfg }).catch(function () { return null; });
   }
 
+  async function pollMediaHealth() {
+    if (!pc) return;
+    if (remoteVideoStream && remoteVideo && remoteVideo.paused && remoteVideo.play) {
+      remoteVideo.play().catch(function () {});
+    }
+    var vidReady = hasVerifiedRemoteRtcVideo();
+    var vidActive = vidReady;
+    var audActive = false;
+
+    if (pc.getStats) {
+      try {
+        var stats = await pc.getStats();
+        var framesNow = 0;
+        var videoBytesNow = 0;
+        var audioBytesNow = 0;
+        stats.forEach(function (report) {
+          if (report.type === 'inbound-rtp' && !report.isRemote) {
+            if (report.kind === 'video' || report.mediaType === 'video') {
+              framesNow += Number(report.framesDecoded || 0);
+              videoBytesNow += Number(report.bytesReceived || 0);
+            } else if (report.kind === 'audio' || report.mediaType === 'audio') {
+              audioBytesNow += Number(report.bytesReceived || 0);
+            }
+          }
+        });
+        if (vidReady) {
+          var videoAdvancing = framesNow > prevFramesDecoded || videoBytesNow > prevVideoBytes;
+          var hasSomeVideoFlow = framesNow > 0 || videoBytesNow > 0;
+          if (videoAdvancing) {
+            staleVideoTicks = 0;
+            vidActive = true;
+          } else if (hasSomeVideoFlow && rtcState === 'connected' && staleVideoTicks < 5) {
+            staleVideoTicks += 1;
+            vidActive = true;
+          } else {
+            staleVideoTicks += 1;
+            vidActive = !hasSomeVideoFlow ? false : staleVideoTicks < 5;
+          }
+          prevFramesDecoded = framesNow;
+          prevVideoBytes = videoBytesNow;
+        } else {
+          staleVideoTicks += 1;
+          vidActive = false;
+        }
+        if (audioBytesNow > prevAudioBytes) {
+          staleAudioTicks = 0;
+          audActive = true;
+        } else if (audioBytesNow > 0 && rtcState === 'connected' && staleAudioTicks < 5) {
+          staleAudioTicks += 1;
+          audActive = true;
+        } else {
+          staleAudioTicks += 1;
+          audActive = false;
+        }
+        prevAudioBytes = audioBytesNow;
+      } catch (_e) {
+        vidActive = vidReady;
+      }
+    }
+
+    var stateChanged = (vidActive !== rtcVideoConfirmed) || (audActive !== rtcAudioConfirmed);
+    rtcVideoConfirmed = vidActive;
+    rtcAudioConfirmed = audActive;
+
+    if (rtcVideoConfirmed && !lastSentVideoOk) {
+      lastSentVideoOk = true;
+      post({ type: 'signalOut', signalType: 'videoOk', targetUserId: readyFromUser || undefined, data: { active: true } });
+    } else if (!rtcVideoConfirmed && lastSentVideoOk && staleVideoTicks >= 5) {
+      lastSentVideoOk = false;
+      post({ type: 'signalOut', signalType: 'videoOk', targetUserId: readyFromUser || undefined, data: { active: false } });
+    }
+
+    if (rtcAudioConfirmed && !lastSentAudioOk) {
+      lastSentAudioOk = true;
+      post({ type: 'signalOut', signalType: 'audioOk', targetUserId: readyFromUser || undefined, data: { active: true } });
+    } else if (!rtcAudioConfirmed && lastSentAudioOk && staleAudioTicks >= 5) {
+      lastSentAudioOk = false;
+      post({ type: 'signalOut', signalType: 'audioOk', targetUserId: readyFromUser || undefined, data: { active: false } });
+    }
+
+    if (stateChanged || (vidReady && remoteRelay.style.display === 'block')) {
+      notifyState();
+    }
+  }
+
   async function startSession(cfg) {
     cleanup();
     callType = cfg.callType || 'VIDEO';
@@ -402,6 +553,7 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     facing = cfg.facing || 'front';
     isMuted = Boolean(cfg.muted);
     isCamOff = Boolean(cfg.camOff);
+    iceServers = (Array.isArray(cfg.iceServers) && cfg.iceServers.length > 0) ? cfg.iceServers : DEFAULT_ICE_SERVERS;
     currentError = null;
     rtcState = 'connecting';
     notifyState();
@@ -413,7 +565,7 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       return;
     }
 
-    pc = new RTCPeerConnection({ iceServers: [] });
+    pc = new RTCPeerConnection({ iceServers: iceServers });
     pc.onicecandidate = function (ev) {
       if (ev.candidate) {
         post({
@@ -431,12 +583,13 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       var ice = pc.iceConnectionState;
       if (st === 'connected' || ice === 'connected' || ice === 'completed') {
         rtcState = 'connected';
-        hasRelayVideo = false;
         if (relayBootTimer) { clearTimeout(relayBootTimer); relayBootTimer = null; }
-        stopRelay();
+        void pollMediaHealth();
         notifyState();
       } else if (st === 'failed' || ice === 'failed') {
         rtcState = 'failed';
+        peerVideoOk = false;
+        peerAudioOk = false;
         startRelay();
         if (isCaller && rtcReady) sendOffer(readyFromUser, true).catch(function () {});
         notifyState();
@@ -445,7 +598,7 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
         notifyState();
         setTimeout(function () {
           if (pc && rtcState !== 'connected') startRelay();
-        }, 1600);
+        }, 1200);
       }
     };
     pc.onconnectionstatechange = syncConn;
@@ -453,39 +606,64 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
 
     pc.ontrack = function (ev) {
       if (!remoteStream) remoteStream = new MediaStream();
-      var added = false;
-      if (ev.track && !remoteStream.getTracks().some(function (t) { return t.id === ev.track.id; })) {
-        remoteStream.addTrack(ev.track);
-        added = true;
-      }
+      var tracks = [];
+      if (ev.track) tracks.push(ev.track);
       if (ev.streams && ev.streams[0]) {
-        var tracks = ev.streams[0].getTracks();
-        for (var i = 0; i < tracks.length; i += 1) {
-          var tr = tracks[i];
-          if (!remoteStream.getTracks().some(function (x) { return x.id === tr.id; })) {
-            remoteStream.addTrack(tr);
-            added = true;
-          }
+        var stTracks = ev.streams[0].getTracks();
+        for (var i = 0; i < stTracks.length; i += 1) {
+          if (tracks.indexOf(stTracks[i]) === -1) tracks.push(stTracks[i]);
         }
       }
-      if (ev.track && ev.track.kind === 'video') {
-        ev.track.onunmute = function () { notifyState(); };
+      var addedVideo = false;
+      var addedAudio = false;
+      for (var k = 0; k < tracks.length; k += 1) {
+        var tr = tracks[k];
+        if (!remoteStream.getTracks().some(function (x) { return x.id === tr.id; })) {
+          remoteStream.addTrack(tr);
+        }
+        if (tr.kind === 'video') {
+          if (!remoteVideoStream) remoteVideoStream = new MediaStream();
+          if (!remoteVideoStream.getTracks().some(function (x) { return x.id === tr.id; })) {
+            remoteVideoStream.addTrack(tr);
+            addedVideo = true;
+          }
+          tr.onunmute = function () {
+            if (remoteVideo.play) remoteVideo.play().catch(function () {});
+            void pollMediaHealth();
+            notifyState();
+          };
+          tr.onmute = function () { notifyState(); };
+          tr.onended = function () { notifyState(); };
+        } else if (tr.kind === 'audio') {
+          if (!remoteAudioStream) remoteAudioStream = new MediaStream();
+          if (!remoteAudioStream.getTracks().some(function (x) { return x.id === tr.id; })) {
+            remoteAudioStream.addTrack(tr);
+            addedAudio = true;
+          }
+          tr.onunmute = function () {
+            if (remoteAudio.play) remoteAudio.play().catch(function () { notifyState({ needAudioTap: true }); });
+            void pollMediaHealth();
+          };
+        }
       }
-      var targetEl = callType === 'VIDEO' ? remoteVideo : remoteAudio;
-      if (added) {
-        remoteStream = new MediaStream(remoteStream.getTracks());
-        targetEl.srcObject = remoteStream;
-      } else if (targetEl.srcObject !== remoteStream) {
-        targetEl.srcObject = remoteStream;
+      if (addedVideo && remoteVideo) {
+        remoteVideo.muted = true;
+        remoteVideo.srcObject = remoteVideoStream;
+        if (remoteVideo.play) remoteVideo.play().catch(function () {});
       }
-      if (targetEl.play) {
-        targetEl.play().catch(function () { notifyState({ needAudioTap: true }); });
+      if (addedAudio && remoteAudio) {
+        remoteAudio.srcObject = remoteAudioStream;
+        if (remoteAudio.play) {
+          remoteAudio.play().catch(function () { notifyState({ needAudioTap: true }); });
+        }
       }
       notifyState();
     };
 
-    remoteVideo.onloadedmetadata = function () { notifyState(); };
-    remoteVideo.onplaying = function () { notifyState(); };
+    remoteVideo.onloadedmetadata = function () { void pollMediaHealth(); notifyState(); };
+    remoteVideo.onloadeddata = function () { void pollMediaHealth(); notifyState(); };
+    remoteVideo.onplaying = function () { void pollMediaHealth(); notifyState(); };
+    remoteVideo.onresize = function () { void pollMediaHealth(); notifyState(); };
 
     var stream = await acquireMedia(callType, facing);
     if (!pc) {
@@ -517,10 +695,15 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     rtcReady = true;
     notifyState();
 
+    if (mediaCheckTimer) clearInterval(mediaCheckTimer);
+    mediaCheckTimer = setInterval(function () {
+      void pollMediaHealth();
+    }, 600);
+
     if (relayBootTimer) clearTimeout(relayBootTimer);
     relayBootTimer = setTimeout(function () {
-      if (pc && rtcState !== 'connected') startRelay();
-    }, 2500);
+      if (pc) startRelay();
+    }, 1200);
 
     if (isCaller) {
       try {
@@ -609,7 +792,13 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       clearTimeout(relayBootTimer);
       relayBootTimer = null;
     }
-    stopRelay();
+    if (mediaCheckTimer) {
+      clearInterval(mediaCheckTimer);
+      mediaCheckTimer = null;
+    }
+    relayBooted = false;
+    stopAudioRelay();
+    stopVideoRelay();
     if (rxCtx) {
       try { rxCtx.close(); } catch (_e1) {}
       rxCtx = null;
@@ -627,10 +816,25 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       localStream = null;
     }
     remoteStream = null;
+    remoteVideoStream = null;
+    remoteAudioStream = null;
     remoteVideo.srcObject = null;
     remoteAudio.srcObject = null;
     localVideo.srcObject = null;
+    remoteRelay.removeAttribute('src');
     hasRelayVideo = false;
+    rtcVideoConfirmed = false;
+    rtcAudioConfirmed = false;
+    peerVideoOk = false;
+    peerAudioOk = false;
+    lastSentVideoOk = false;
+    lastSentAudioOk = false;
+    prevFramesDecoded = 0;
+    prevVideoBytes = 0;
+    staleVideoTicks = 0;
+    prevAudioBytes = 0;
+    staleAudioTicks = 0;
+    lastOfferSentAt = 0;
     pendingOffer = null;
     pendingAnswer = null;
     pendingIce = [];
@@ -642,6 +846,12 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
     if (!msg || !msg.type) return;
     if (msg.type === 'init') {
       void startSession(msg);
+      return;
+    }
+    if (msg.type === 'layout') {
+      if (typeof msg.topPipPx === 'number' && localVideo) {
+        localVideo.style.top = Math.max(72, Math.round(msg.topPipPx)) + 'px';
+      }
       return;
     }
     if (msg.type === 'cleanup') {
@@ -660,7 +870,12 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       if (localStream) {
         localStream.getVideoTracks().forEach(function (t) { t.enabled = !isCamOff; });
       }
-      notifyState();
+      if (relayBooted) {
+        post({ type: 'streamOut', kind: 'camOff', data: isCamOff ? '1' : '0' });
+        syncRelaySenders();
+      } else {
+        notifyState();
+      }
       return;
     }
     if (msg.type === 'flip') {
@@ -672,18 +887,22 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       return;
     }
     if (msg.type === 'stream') {
-      if (rtcState !== 'connected' && !relaySending) {
-        startRelay();
-      }
+      if (!relayBooted) startRelay();
       if (msg.kind === 'audio' && msg.data) {
         playRelayPcm(msg.data, msg.sampleRate || 16000);
       } else if (msg.kind === 'frame' && msg.data && callType === 'VIDEO') {
-        if (!hasLiveVideoTrack(remoteStream)) {
+        if (!hasVerifiedRemoteRtcVideo()) {
           remoteRelay.src = msg.data;
           if (!hasRelayVideo) {
             hasRelayVideo = true;
             notifyState();
           }
+        }
+      } else if (msg.kind === 'camOff' && callType === 'VIDEO') {
+        if (msg.data === '1') {
+          hasRelayVideo = false;
+          remoteRelay.removeAttribute('src');
+          notifyState();
         }
       }
       return;
@@ -694,8 +913,22 @@ export function buildCallWebViewHtml(topPipPx = 112): string {
       if (stype === 'ready') {
         readyFromUser = fromId;
         if (pc && rtcReady && isCaller) {
-          void sendOffer(fromId, false).catch(function () {});
+          var alreadyAnswered = Boolean(pc.currentRemoteDescription);
+          var offerFresh = pc.signalingState === 'have-local-offer' && (Date.now() - lastOfferSentAt) < 3000;
+          if (!alreadyAnswered && !offerFresh) {
+            void sendOffer(fromId, false).catch(function () {});
+          }
         }
+        return;
+      }
+      if (stype === 'videoOk') {
+        peerVideoOk = Boolean(msg.data && msg.data.active);
+        syncRelaySenders();
+        return;
+      }
+      if (stype === 'audioOk') {
+        peerAudioOk = Boolean(msg.data && msg.data.active);
+        syncRelaySenders();
         return;
       }
       if (stype === 'offer') {

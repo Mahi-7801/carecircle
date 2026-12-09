@@ -839,6 +839,42 @@ chatRouter.post('/families/:familyId/calls', requireFamilyOrLinkedDoctor, async 
   }
 });
 
+interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+const DEFAULT_STUN_SERVERS: IceServerConfig[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+function getWebRtcIceServers(): IceServerConfig[] {
+  const rawJson = (process.env.WEBRTC_ICE_SERVERS_JSON ?? '').trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as IceServerConfig[];
+      }
+    } catch {
+      /* fall through to defaults */
+    }
+  }
+  const servers: IceServerConfig[] = [...DEFAULT_STUN_SERVERS];
+  const turnUrl = (process.env.TURN_URL ?? '').trim();
+  if (turnUrl) {
+    const entry: IceServerConfig = { urls: turnUrl };
+    if (process.env.TURN_USERNAME?.trim()) entry.username = process.env.TURN_USERNAME.trim();
+    if (process.env.TURN_CREDENTIAL?.trim()) entry.credential = process.env.TURN_CREDENTIAL.trim();
+    servers.push(entry);
+  }
+  return servers;
+}
+
 async function loadAuthorizedCall(callId: number, userId: number) {
   const call = await loadCallById(callId);
   if (!call) throw notFound('Call not found');
@@ -850,7 +886,7 @@ chatRouter.get('/calls/:callId', async (req, res, next) => {
   try {
     const r = req as unknown as AuthedRequest;
     const call = await loadAuthorizedCall(Number(req.params.callId), r.userId);
-    res.json({ call });
+    res.json({ call, iceServers: getWebRtcIceServers() });
   } catch (err) {
     next(err);
   }

@@ -57,7 +57,7 @@ export type RealtimeEvent =
     familyId: number;
     callId: number;
     fromUserId: number;
-    kind: 'audio' | 'frame';
+    kind: 'audio' | 'frame' | 'camOff';
     data: string;
     sampleRate?: number;
   }
